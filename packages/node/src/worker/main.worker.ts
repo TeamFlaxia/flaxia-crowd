@@ -1,6 +1,6 @@
 import type { WorkloadType, NodeModelCacheSnapshot } from '@flaxia/sdk';
 import { HEAVY_WORKLOADS } from '@flaxia/sdk';
-import { CpuThrottle, DEFAULT_WAIT_SLOT_MS, ThrottleBusyError } from '../executor/throttle';
+import { CpuThrottle, DEFAULT_WAIT_SLOT_MS } from '../executor/throttle';
 import { PermanentTaskError, isPermanentTaskError } from '../executor/errors';
 import { MAX_TASK_RESULT_BYTES, isResultWithinLimit } from '../executor/resultLimits';
 import {
@@ -19,16 +19,7 @@ let throttle: CpuThrottle | null = null;
  */
 const HEAVY_EXECUTION: ReadonlySet<string> = new Set<string>([...HEAVY_WORKLOADS, 'ai-preload']);
 
-/**
- * CPU-budget policy for a task that arrives while the device is saturated.
- *
- * The wait budget must stay well under the WorkerPool timeout (300s default)
- * because the worker owns the whole budget; when it is exhausted the task is
- * rejected with a retryable error instead of being force-started at 100% CPU.
- */
 const SLOT_WAIT_BUDGET_MS = DEFAULT_WAIT_SLOT_MS;
-const SLOT_WAIT_RETRIES = 1;
-const SLOT_RETRY_COOLDOWN_MS = 15_000;
 
 /** Task ids the coordinator asked us to abort, with the reason to surface. */
 const cancelRequested = new Map<string, string>();
@@ -55,56 +46,18 @@ function waitForTokenFlow(id: string): Promise<void> {
 // The task this worker is executing right now, if any (tasks are serialized).
 let activeTaskId: string | null = null;
 
-/**
- * Duty-cycle accounting starts at the first real work signal (a streamed token
- * or an inference step), not at task dispatch. Model downloads and wasm init
- * run inside `runWorkload`; charging that cold load to the burst made the first
- * yield compute a pause of work * (1/maxLoad - 1) — minutes for a 342 MB model —
- * with no log, so the coordinator timed the task out. The first step still
- * opens the burst and every later step is charged and held to the CPU cap.
- */
-let dutyCycleStarted = false;
-function beginDutyCycle(): void {
-  if (dutyCycleStarted) return;
-  dutyCycleStarted = true;
-  throttle?.beginWork();
-}
-
 const IDLE_EVICT_MS = 60_000;
 
-/**
- * Acquire a CPU slot before starting a task.
- *
- * `waitForSlot()` throws once its budget is exhausted instead of starting the
- * task anyway; this gives the device one bounded cooldown and then fails the
- * task with a retryable marker so the orchestrator can move it to an idle node.
- */
+/** Validate the slot budget before starting a task. */
 async function waitForCpuSlot(): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await throttle!.waitForSlot(SLOT_WAIT_BUDGET_MS);
-      return;
-    } catch (err) {
-      if (!(err instanceof ThrottleBusyError)) throw err;
-      if (attempt >= SLOT_WAIT_RETRIES) {
-        throw new Error(
-          `device CPU busy: ${err.message}; task not started, retry on an idle node (retryable)`,
-        );
-      }
-      console.warn(
-        `[flaxia-node:worker] ${err.message}; cooling down ${SLOT_RETRY_COOLDOWN_MS}ms before retrying`,
-      );
-      await new Promise((resolve) => setTimeout(resolve, SLOT_RETRY_COOLDOWN_MS));
-    }
-  }
+  await throttle!.waitForSlot(SLOT_WAIT_BUDGET_MS);
 }
 
 /**
  * Token sink for streaming workloads.
  *
  * The cancellation check is synchronous so an abort that arrives mid-stream is
- * observed on the very next token (no microtask delay), while the CPU duty
- * cycle yields between tokens so a long generation cannot pin a core.
+ * observed on the very next token (no microtask delay).
  */
 function createTokenSink(id: string): (token: string) => Promise<void> {
   const postToken = (token: string): void => {
@@ -115,7 +68,6 @@ function createTokenSink(id: string): (token: string) => Promise<void> {
   return async (token: string): Promise<void> => {
     await waitForTokenFlow(id);
     postToken(token);
-    beginDutyCycle();
     await throttle?.yieldIfOverloaded();
   };
 }
@@ -311,7 +263,6 @@ self.onmessage = async (e: MessageEvent) => {
   }
   const taskStartedAt = performance.now();
   activeTaskId = id;
-  dutyCycleStarted = false;
   releaseTokenFlow(id);
 
   try {
@@ -333,11 +284,6 @@ self.onmessage = async (e: MessageEvent) => {
     }
 
     await waitForCpuSlot();
-
-    // Mid-execution limiting is started lazily by `beginDutyCycle()` on the
-    // first token/step, after any model download and wasm init have finished.
-    // The pre-task gate alone cannot stop a 10-minute generation from pinning
-    // a core at 100%; the yields between tokens/batches hold the duty cycle.
 
     const heartbeat = setInterval(() => {
       self.postMessage({
@@ -366,7 +312,6 @@ self.onmessage = async (e: MessageEvent) => {
         emitToken,
         { fileSourceOrigins, containerImageOrigins, ccRangeOrigins },
         async () => {
-          beginDutyCycle();
           await throttle?.yieldIfOverloaded();
         },
       );
@@ -385,9 +330,6 @@ self.onmessage = async (e: MessageEvent) => {
       cancelRequested.delete(id);
       releaseTokenFlow(id);
       clearInterval(heartbeat);
-      // A task that fails before its first token/step never opened the burst;
-      // close it here so cold-load wall time is not charged as CPU work either.
-      beginDutyCycle();
       throttle.markTaskComplete(performance.now() - taskStart);
       armIdleEviction();
     }

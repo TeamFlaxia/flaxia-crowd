@@ -41,7 +41,7 @@ function validatePayload(payload: EmbedGemmaPayload): { texts: string[]; dimensi
 
 export async function handleEmbedGemma(
   payload: EmbedGemmaPayload,
-  /** Called between model calls so the worker can hold its CPU duty cycle. */
+  /** Called between model calls. */
   onBatch?: () => void | Promise<void>,
 ): Promise<EmbedGemmaResult> {
   const { texts, dimensions } = validatePayload(payload);

@@ -54,7 +54,7 @@ export const THEIA_TOPK = 8;
 const SPAN_CONTEXT_TOKENS = 32;
 
 export interface TheiaDenoiseOptions {
-  /** Called between denoise steps so the worker can hold its CPU duty cycle. */
+  /** Called between denoise steps. */
   onStep?: () => void | Promise<void>;
 }
 
