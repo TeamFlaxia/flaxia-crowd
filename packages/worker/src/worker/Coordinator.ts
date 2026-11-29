@@ -37,8 +37,16 @@ export const DEFAULT_TIMEOUT_MS = 60000;
 /** Permanent failure recorded when the owning caller cancels a task. */
 export const CANCELLED_BY_CALLER = 'cancelled_by_caller';
 export const MAX_RETRIES = 3;
-export const STALE_NODE_MS = 60000;
 export const ALARM_INTERVAL_MS = 30000;
+/**
+ * A node is only garbage-collected after six missed heartbeat windows. Heavy
+ * Theia nodes can be busy loading a ~342 MB base model (or a LoRA adapter) for
+ * minutes; the old 60 s cutoff dropped a freshly registered node in the middle
+ * of that work and failed its in-flight task.
+ */
+export const STALE_NODE_MS = 6 * ALARM_INTERVAL_MS;
+/** Short retry so a task that missed a node's first eligible window is retried promptly. */
+export const ASSIGN_RETRY_MS = 2000;
 
 // --- Queue, fan-out and payload caps (DoS bounds) ---
 
@@ -238,6 +246,9 @@ interface SubscriberAttachment {
 interface TenantQueueCounters {
   assignedByPriority: Record<0 | 1 | 2 | 3, number>;
   rejectionCounts: Record<"global-cap" | "tenant-cap" | "enqueue-rate", number>;
+  noCandidateCount: number;
+  lastNoCandidateReason: string | null;
+  lastNoCandidateAt: number | null;
   lastAssignmentWaitMs: number | null;
   maxAssignmentWaitMs: number | null;
   updatedAt: number | null;
@@ -247,6 +258,9 @@ function emptyTenantQueueCounters(): TenantQueueCounters {
   return {
     assignedByPriority: { 0: 0, 1: 0, 2: 0, 3: 0 },
     rejectionCounts: { "global-cap": 0, "tenant-cap": 0, "enqueue-rate": 0 },
+    noCandidateCount: 0,
+    lastNoCandidateReason: null,
+    lastNoCandidateAt: null,
     lastAssignmentWaitMs: null,
     maxAssignmentWaitMs: null,
     updatedAt: null,
@@ -464,8 +478,12 @@ export class Coordinator extends DurableObject<Env> {
 
     if (node.awaitingPong) {
       // Ask for the fresh snapshot now; the alarm below is the fallback ping if
-      // this one is lost. Scheduling resumes in the `pong` handler.
+      // this one is lost. Scheduling resumes in the `pong` handler. A short
+      // retry alarm also picks up work that arrived while we waited: a node must
+      // not sit invisible for a whole heartbeat window just because its first
+      // pong was dropped.
       this.sendToNode(nodeId, { type: "ping" });
+      await this.scheduleAlarmAt(Date.now() + ASSIGN_RETRY_MS);
     } else {
       await this.tryAssignAll();
     }
@@ -473,11 +491,7 @@ export class Coordinator extends DurableObject<Env> {
     // A signaling-only node can be the first activity in a fresh coordinator.
     // Start heartbeats without waiting for a task to schedule the first alarm,
     // and keep any earlier task deadline already pending.
-    const heartbeatAt = Date.now() + ALARM_INTERVAL_MS;
-    const alarm = await this.ctx.storage.getAlarm();
-    if (alarm === null || alarm > heartbeatAt) {
-      await this.ctx.storage.setAlarm(heartbeatAt);
-    }
+    await this.scheduleAlarmAt(Date.now() + ALARM_INTERVAL_MS);
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -958,6 +972,14 @@ export class Coordinator extends DurableObject<Env> {
     if (!alarm || alarm > sweepAt) {
       await this.ctx.storage.setAlarm(sweepAt);
     }
+    // A task submitted while the only node is momentarily ineligible (first
+    // heartbeat, stale lease) must be re-broadcast soon, not left pending until
+    // the next heartbeat or the workload's (30-minute Theia) deadline. Without
+    // a task that was assigned immediately there is nothing to retry, so keep
+    // the original TTL sweep.
+    if ((await this.getIdleNodes()).length > 0 && (await this.getPending()).includes(body.id)) {
+      await this.scheduleAlarmAt(Date.now() + ASSIGN_RETRY_MS);
+    }
 
     return Response.json({ message: "Task submitted", taskId: body.id });
   }
@@ -984,6 +1006,9 @@ export class Coordinator extends DurableObject<Env> {
       pendingByPriority,
       assignedByPriority: counters.assignedByPriority,
       rejectionCounts: counters.rejectionCounts,
+      noCandidateCount: counters.noCandidateCount,
+      lastNoCandidateReason: counters.lastNoCandidateReason,
+      lastNoCandidateAt: counters.lastNoCandidateAt,
       oldestPendingWaitMs,
       lastAssignmentWaitMs: counters.lastAssignmentWaitMs,
       maxAssignmentWaitMs: counters.maxAssignmentWaitMs,
@@ -993,7 +1018,10 @@ export class Coordinator extends DurableObject<Env> {
   }
 
   private async readTenantQueueCounters(tenantId: string): Promise<TenantQueueCounters> {
-    return await this.ctx.storage.get<TenantQueueCounters>(`queue:stats:${tenantId}`) ?? emptyTenantQueueCounters();
+    const stored = await this.ctx.storage.get<Partial<TenantQueueCounters>>(`queue:stats:${tenantId}`);
+    // Counters added after deployment are missing on records written by the
+    // previous version; merge instead of producing NaN on the first update.
+    return { ...emptyTenantQueueCounters(), ...stored };
   }
 
   private async recordQueueRejection(
@@ -1012,6 +1040,32 @@ export class Coordinator extends DurableObject<Env> {
     stats.assignedByPriority[priority] = Math.min(Number.MAX_SAFE_INTEGER, stats.assignedByPriority[priority] + 1);
     stats.lastAssignmentWaitMs = task.queueWaitMs ?? 0;
     stats.maxAssignmentWaitMs = Math.max(stats.maxAssignmentWaitMs ?? 0, task.queueWaitMs ?? 0);
+    stats.updatedAt = Date.now();
+    await this.ctx.storage.put(`queue:stats:${task.tenantId}`, stats);
+  }
+
+  /**
+   * Explain a scheduling pass that found no eligible node. The reason is kept
+   * on the task (visible via GET /crowd/tasks/:id) and aggregated per tenant in
+   * /crowd/queue/stats, so a stalled queue no longer looks like a flaky miss.
+   */
+  private async recordNoCandidate(task: TaskRecord, reason: string) {
+    const blockers = reason.split(",");
+    const reasonChanged = task.placementReason !== 'no-eligible-candidate' ||
+      JSON.stringify(task.placementBlockers ?? []) !== JSON.stringify(blockers);
+    if (reasonChanged) {
+      task.placementReason = 'no-eligible-candidate';
+      task.placementBlockers = blockers;
+      await this.ctx.storage.put(this.taskKey(task.tenantId, task.id), task);
+    }
+    const stats = await this.readTenantQueueCounters(task.tenantId);
+    // A short retry alarm can run several passes in a row; count one stalled
+    // window, not every identical pass.
+    if (stats.lastNoCandidateReason === reason && stats.lastNoCandidateAt !== null &&
+        Date.now() - stats.lastNoCandidateAt < ASSIGN_RETRY_MS) return;
+    stats.noCandidateCount = Math.min(Number.MAX_SAFE_INTEGER, stats.noCandidateCount + 1);
+    stats.lastNoCandidateReason = reason;
+    stats.lastNoCandidateAt = Date.now();
     stats.updatedAt = Date.now();
     await this.ctx.storage.put(`queue:stats:${task.tenantId}`, stats);
   }
@@ -1297,6 +1351,12 @@ export class Coordinator extends DurableObject<Env> {
       await this.ctx.storage.get<number>("queue:tenantServed") ?? 0,
     );
     const orderedIds = queueOrder.ordered.map((task) => task.id);
+    if (!remainingIdle.length && orderedIds.length) {
+      // No node at all is also an explicit placement outcome. Record it on the
+      // highest-priority pending task so operators can see why the queue stalled.
+      const first = await this.getTask(orderedIds[0]);
+      if (first) await this.recordNoCandidate(first, "no-idle-node");
+    }
     let assignments = 0;
     let servedCursor: { tenantId: string; served: number } | undefined;
     let remainingPending = pendingIds.slice();
@@ -1308,37 +1368,57 @@ export class Coordinator extends DurableObject<Env> {
       const payload = task.payload as {
         model?: unknown;
         expert?: unknown;
+        phase?: unknown;
         options?: { dtype?: unknown; device?: unknown };
       } | null;
       const { modelId: model, adapterId } = resolveWarmTarget(task.workload, payload?.model, payload?.expert);
+      const wantDtype = typeof payload?.options?.dtype === "string" ? payload.options.dtype : undefined;
+      const wantBackend = typeof payload?.options?.device === "string" ? payload.options.device : undefined;
+      // Only tasks whose exact cache identity matters need a freshly reported
+      // snapshot. A base `theia-inference` generate loads its own dLLM and must
+      // not be held back just because a reconnecting node has not ponged yet.
+      // Other workloads keep the stricter wait-for-first-heartbeat rule.
+      const baseTheiaGenerate = task.workload === 'theia-inference' &&
+        adapterId === undefined && payload?.phase !== 'denoise' &&
+        wantDtype === undefined && wantBackend === undefined;
+      const cacheSensitive = !baseTheiaGenerate;
+      const blockers = new Set<string>();
 
       const candidates: PlacementCandidate[] = [];
 
       for (const nodeId of remainingIdle) {
         const node = nodes.get(nodeId);
-        if (!node || node.status !== "idle") continue;
-        // A reconnected node's saved snapshots are hints until its first pong.
-        // Other events (enqueue, settlement, alarm) may run before that pong.
-        if (node.awaitingPong) continue;
-        if (reservationBlocksAllocation(node.reservation, Date.now())) continue;
-        if (taskNeedsFileSources(task) && !node.fileSources) continue;
-        if (!node.capabilities.includes(task.workload as WorkloadType)) continue;
+        if (!node || node.status !== "idle") { blockers.add("node-not-idle"); continue; }
+        if (reservationBlocksAllocation(node.reservation, Date.now())) { blockers.add("node-reserved"); continue; }
+        if (taskNeedsFileSources(task) && !node.fileSources) { blockers.add("file-sources"); continue; }
+        if (!node.capabilities.includes(task.workload as WorkloadType)) { blockers.add("capability-mismatch"); continue; }
         // A LoRA expert is an opt-in capability: never send an expert task to
         // a node that did not register that exact adapter. Tasks without an
         // expert keep the old, capability-only routing.
         if (adapterId !== undefined && !node.expertCapabilities?.includes(theiaExpertCapability(adapterId))) {
+          blockers.add("expert-capability-mismatch");
           continue;
         }
-        // Never hand a heavy WASM workload to a low-memory / mobile node; the
-        // model load would spike memory and get the device's process killed.
-        if (node.lowMemory && HEAVY_WORKLOADS.has(task.workload)) continue;
         // There is no verified node-site proof yet. Do not treat a signed but
         // self-asserted `siteId` as authentication for a site's allow-list.
-        if (task.allowedSites?.length) continue;
+        if (task.allowedSites?.length) { blockers.add("site-restricted"); continue; }
         const sockets = this.ctx.getWebSockets(nodeId);
-        if (sockets.length === 0) continue;
+        if (sockets.length === 0) { blockers.add("no-socket"); continue; }
 
         const now = Date.now();
+        const cache = node.modelCache && isNodeModelCacheSnapshot(node.modelCache, now) ? node.modelCache : undefined;
+        // A reconnecting node's saved snapshots are hints until its first pong,
+        // but only for tasks that actually depend on a cached model identity.
+        if (node.awaitingPong && cacheSensitive) { blockers.add("awaiting-pong"); continue; }
+        // A resident base model proves this node can commit the heavy weights,
+        // even if its registration-time low-memory claim was stale or missing.
+        const residentBase = !!model && !!cache?.entries.some((entry) =>
+          cacheEntryMatches(entry, model, undefined, undefined, undefined));
+        if (node.lowMemory && HEAVY_WORKLOADS.has(task.workload) && !residentBase) {
+          blockers.add("low-memory");
+          continue;
+        }
+
         const report = node.resources;
         const gpuMetric = report?.gpu.computeCompletionMs;
         const gpuCompletionMs = report && report.expiresAt > now && report.gpu.expiresAt > now &&
@@ -1350,9 +1430,6 @@ export class Coordinator extends DurableObject<Env> {
           cpuMetric.expiresAt > now && cpuMetric.value !== null
           ? cpuMetric.value
           : now - node.lastPongAt <= STALE_NODE_MS ? loadBucket(node.cpuLoad) : null;
-        const wantDtype = typeof payload?.options?.dtype === "string" ? payload.options.dtype : undefined;
-        const wantBackend = typeof payload?.options?.device === "string" ? payload.options.device : undefined;
-        const cache = node.modelCache && isNodeModelCacheSnapshot(node.modelCache, now) ? node.modelCache : undefined;
         // The resident base and each LoRA adapter are distinct cache entries:
         // an expert task needs its own adapter, every other task the bare base.
         const warmModel = !!model && !!cache?.entries.some((entry) =>
@@ -1374,18 +1451,25 @@ export class Coordinator extends DurableObject<Env> {
           cpuLoad,
           assignedCount: node.assignedCount ?? 0,
           connectedAt: node.connectedAt,
+          // Prefer nodes with a fresh snapshot, but never exclude a capable
+          // node from a base task just because its heartbeat is still in flight.
+          needsHeartbeat: node.awaitingPong === true,
+          lowMemoryPenalty: node.lowMemory === true && !residentBase,
         });
       }
 
       const selected = rankPlacementCandidates(candidates)[0];
       const chosenNode = selected?.candidate.nodeId ?? null;
 
-      if (!chosenNode) continue;
+      if (!chosenNode) {
+        const reason = blockers.size ? [...blockers].sort().join(",") : "no-idle-node";
+        await this.recordNoCandidate(task, reason);
+        continue;
+      }
       assignments++;
       servedCursor = queueOrder.cursorAfter[taskId];
-      // `warm-base-model` is a coordinator-local reason; the published SDK
-      // TaskRecord type will carry it in a separate SDK change.
       task.placementReason = selected.reason as TaskRecord['placementReason'];
+      task.placementBlockers = undefined;
 
       task.status = "processing";
       task.assignedNodeId = chosenNode;
@@ -1599,6 +1683,14 @@ export class Coordinator extends DurableObject<Env> {
     if (this.processingCache) return this.processingCache;
     this.processingCache = (await this.ctx.storage.get<string[]>("queue:processing")) || [];
     return this.processingCache;
+  }
+
+  /** Bring the next wake-up forward without delaying an earlier deadline. */
+  private async scheduleAlarmAt(at: number): Promise<void> {
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm > at) {
+      await this.ctx.storage.setAlarm(at);
+    }
   }
 
   private async getIdleNodes(): Promise<string[]> {

@@ -25,6 +25,15 @@ describe('inference placement', () => {
     expect(ranked[0].reason).toBe('warm-model');
   });
 
+  it('ranks a fresh capable node above a reconnecting or low-memory node', () => {
+    const ranked = rankPlacementCandidates([
+      candidate('awaiting-pong', { connectedAt: 1, needsHeartbeat: true }),
+      candidate('low-flag', { connectedAt: 2, lowMemoryPenalty: true }),
+      candidate('fresh', { connectedAt: 3 }),
+    ]);
+    expect(ranked.map(({ candidate: item }) => item.nodeId)).toEqual(['fresh', 'low-flag', 'awaiting-pong']);
+  });
+
   it('keeps unknown measurements distinct and uses assignment count as a tie break', () => {
     const ranked = rankPlacementCandidates([
       candidate('unknown', { assignedCount: 4 }),

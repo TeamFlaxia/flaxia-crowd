@@ -2,7 +2,7 @@ import { env, fetchMock, runInDurableObject } from 'cloudflare:test';
 import { describe, it, expect, vi } from 'vitest';
 import type { NodeResourceReport, NodeModelCacheSnapshot, TaskRecord } from '@flaxia/sdk';
 import { MAX_RESOURCE_CAPACITY_BYTES, THEIA_DLLM_MODEL_ID, verifyCrowdWebhook } from '@flaxia/sdk';
-import { ALARM_INTERVAL_MS, CANCELLED_BY_CALLER, MAX_PENDING_TASKS, MAX_PENDING_TTL_MS, MAX_RETRIES, MAX_RESULT_BYTES, MAX_SUBSCRIBERS_PER_TASK, THEIA_MAX_PENDING_TTL_MS, pendingTtlMs, resolveWarmModelId, resolveWarmTarget, taskTimeoutMs, validateResultPayload } from '../Coordinator';
+import { ALARM_INTERVAL_MS, ASSIGN_RETRY_MS, CANCELLED_BY_CALLER, MAX_PENDING_TASKS, MAX_PENDING_TTL_MS, MAX_RETRIES, MAX_RESULT_BYTES, MAX_SUBSCRIBERS_PER_TASK, STALE_NODE_MS, THEIA_MAX_PENDING_TTL_MS, pendingTtlMs, resolveWarmModelId, resolveWarmTarget, taskTimeoutMs, validateResultPayload } from '../Coordinator';
 import { parseWarmModels } from '../../crowd/index';
 import { TEST_WEBHOOK_SIGNING_SECRET } from './testSecrets';
 
@@ -287,6 +287,70 @@ describe('Coordinator', () => {
 
     expect((await getTask(task.id)).assignedNodeId).toBe('theia-plain');
     expect(jsonFrames(base).some((frame) => frame.type === 'task' && frame.taskId === task.id)).toBe(true);
+  });
+
+  it('assigns a base theia task to a registered node before its first pong', async () => {
+    stub = newStub();
+    const node = await connectNode('theia-awaiting-pong', 'capabilities=theia-inference');
+    await withStorage(async (storage) => {
+      const record = (await storage.get<NodeRecord>('node:theia-awaiting-pong'))!;
+      record.awaitingPong = true;
+      await storage.put('node:theia-awaiting-pong', record);
+    });
+
+    const task = makeTask({
+      workload: 'theia-inference',
+      payload: { messages: [{ role: 'user', content: 'ping' }], model: THEIA_DLLM_MODEL_ID },
+    });
+    await seedPending([task], ['theia-awaiting-pong']);
+    await runAssign();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const scheduled = await getTask(task.id);
+    expect(scheduled.assignedNodeId).toBe('theia-awaiting-pong');
+    expect(scheduled.placementReason).toBe('only-eligible-candidate');
+    expect(jsonFrames(node).some((frame) => frame.type === 'task' && frame.taskId === task.id)).toBe(true);
+  });
+
+  it('assigns a base theia task to a low-flag node that proves its model is resident', async () => {
+    stub = newStub();
+    const node = await connectNode('theia-resident-lowflag', 'capabilities=theia-inference&lowMemory=true');
+    await withStorage(async (storage) => {
+      const record = (await storage.get<NodeRecord>('node:theia-resident-lowflag'))!;
+      record.modelCache = freshCache(Date.now(), readyEntry(THEIA_DLLM_MODEL_ID));
+      await storage.put('node:theia-resident-lowflag', record);
+    });
+
+    const task = makeTask({
+      workload: 'theia-inference',
+      payload: { messages: [{ role: 'user', content: 'ping' }], model: 'qwen-dlm-4b' },
+    });
+    await seedPending([task], ['theia-resident-lowflag']);
+    await runAssign();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect((await getTask(task.id)).assignedNodeId).toBe('theia-resident-lowflag');
+    expect(jsonFrames(node).some((frame) => frame.type === 'task' && frame.taskId === task.id)).toBe(true);
+  });
+
+  it('records an explicit no-eligible-candidate reason when an expert node is missing', async () => {
+    stub = newStub();
+    await connectNode('theia-no-expert', 'capabilities=theia-inference');
+    const task = makeTask({
+      workload: 'theia-inference',
+      payload: { messages: [{ role: 'user', content: 'hi' }], model: THEIA_DLLM_MODEL_ID, expert: 'code' },
+    });
+    await seedPending([task], ['theia-no-expert']);
+    await runAssign();
+
+    const pending = await getTask(task.id);
+    expect(pending.status).toBe('pending');
+    expect(pending.placementReason).toBe('no-eligible-candidate');
+    expect(pending.placementBlockers).toContain('expert-capability-mismatch');
+
+    const stats = await stub.fetch(`http://internal/queue-stats?tenantId=${TENANT}`).then(r => r.json() as Promise<any>);
+    expect(stats.noCandidateCount).toBeGreaterThanOrEqual(1);
+    expect(stats.lastNoCandidateReason).toContain('expert-capability-mismatch');
   });
 
   it('matches a resident LoRA adapter by adapter id when placing an expert task', async () => {
@@ -609,10 +673,11 @@ describe('Coordinator', () => {
 
   it('garbage-collects stale nodes and fails their in-flight tasks', async () => {
     stub = newStub();
-    const task = makeTask({ status: 'processing', assignedNodeId: 'node-stale', assignedAt: Date.now() - 120000, retryCount: MAX_RETRIES });
+    const staleAt = Date.now() - STALE_NODE_MS - 5_000;
+    const task = makeTask({ status: 'processing', assignedNodeId: 'node-stale', assignedAt: staleAt, retryCount: MAX_RETRIES });
     const staleNode: NodeRecord = {
       id: 'node-stale', status: 'busy', capabilities: ['ai-inference'],
-      cpuLoad: 0, connectedAt: Date.now(), lastPongAt: Date.now() - 120000, currentTaskId: task.id,
+      cpuLoad: 0, connectedAt: staleAt, lastPongAt: staleAt, currentTaskId: task.id,
     };
     await seedProcessingTask(task, staleNode);
 
@@ -624,6 +689,23 @@ describe('Coordinator', () => {
     await withStorage(async (storage) => {
       expect(await storage.get('node:node-stale')).toBeUndefined();
     });
+  });
+
+  it('keeps a heavy node past the old 60s cutoff so a slow model load does not drop it', async () => {
+    stub = newStub();
+    const node = await connectNode('theia-slow-load', 'capabilities=theia-inference');
+    await withStorage(async (storage) => {
+      const record = (await storage.get<NodeRecord>('node:theia-slow-load'))!;
+      record.lastPongAt = Date.now() - 90_000;
+      await storage.put('node:theia-slow-load', record);
+    });
+
+    await runAlarm();
+
+    await withStorage(async (storage) => {
+      expect(await storage.get<NodeRecord>('node:theia-slow-load')).toBeDefined();
+    });
+    node.socket.close();
   });
 
   it('does NOT requeue a task when its node reconnects with the task still in flight', async () => {
@@ -886,6 +968,19 @@ describe('Coordinator', () => {
     const alarm = await withStorage((storage) => storage.getAlarm());
     expect(alarm).toBeTruthy();
     expect(alarm!).toBeLessThanOrEqual(Date.now() + MAX_PENDING_TTL_MS + 1000);
+  });
+
+  it('schedules a prompt re-broadcast alarm instead of waiting for the pending TTL', async () => {
+    stub = newStub();
+    // A registered but not-yet-usable node: the task stays pending and must be
+    // retried soon instead of waiting for the Theia deadline.
+    await connectNode('retry-alarm-node', 'capabilities=theia-inference&lowMemory=true');
+    const task = makeTask({ workload: 'theia-inference', timeoutMs: THEIA_MAX_PENDING_TTL_MS });
+    await stub.fetch('http://internal/enqueue', { method: 'POST', body: JSON.stringify(task) });
+
+    const alarm = await withStorage((storage) => storage.getAlarm());
+    expect(alarm).toBeTruthy();
+    expect(alarm!).toBeLessThanOrEqual(Date.now() + ASSIGN_RETRY_MS + 1000);
   });
 
   it('fails a pending task that outlives the pending TTL', async () => {

@@ -729,7 +729,11 @@ export interface TaskRecord {
   assignedNodeId?: string;
   assignedCoordinatorNodeId?: string;
   assignedExpertNodeIds?: string[];
-  /** Compact explanation of the coordinator's selected placement heuristic. */
+  /**
+   * Compact explanation of the coordinator's placement outcome. While pending,
+   * `no-eligible-candidate` means the task was broadcast but no node passed the
+   * hard placement filters; `placementBlockers` lists the rejected reasons.
+   */
   placementReason?:
     | 'only-eligible-candidate'
     | 'warm-model'
@@ -738,7 +742,10 @@ export interface TaskRecord {
     | 'known-capacity'
     | 'reported-load'
     | 'assignment-count'
-    | 'stable-order';
+    | 'stable-order'
+    | 'no-eligible-candidate';
+  /** Hard-filter reasons that prevented placement in the last scheduling pass. */
+  placementBlockers?: string[];
   retryCount: number;
   timeoutMs: number;
   callbackUrl?: string;
@@ -779,6 +786,9 @@ export interface TaskQueueStats {
   pendingByPriority: Record<0 | 1 | 2 | 3, number>;
   assignedByPriority: Record<0 | 1 | 2 | 3, number>;
   rejectionCounts: Record<'global-cap' | 'tenant-cap' | 'enqueue-rate', number>;
+  noCandidateCount: number;
+  lastNoCandidateReason: string | null;
+  lastNoCandidateAt: number | null;
   oldestPendingWaitMs: number | null;
   lastAssignmentWaitMs: number | null;
   maxAssignmentWaitMs: number | null;

@@ -23,6 +23,10 @@ export interface PlacementCandidate {
   cpuLoad: number | null;
   assignedCount: number;
   connectedAt: number;
+  /** Node has not answered its first pong; its cache snapshot is only a hint. */
+  needsHeartbeat?: boolean;
+  /** Registration-time low-memory claim without a resident model to prove otherwise. */
+  lowMemoryPenalty?: boolean;
 }
 
 export interface RankedPlacement {
@@ -37,6 +41,8 @@ export interface RankedPlacement {
 export function rankPlacementCandidates(candidates: PlacementCandidate[]): RankedPlacement[] {
   const ranked = [...candidates].sort((a, b) =>
     warmthTier(b) - warmthTier(a) ||
+    Number(a.needsHeartbeat === true) - Number(b.needsHeartbeat === true) ||
+    Number(a.lowMemoryPenalty === true) - Number(b.lowMemoryPenalty === true) ||
     (a.gpuCompletionMs ?? Number.POSITIVE_INFINITY) - (b.gpuCompletionMs ?? Number.POSITIVE_INFINITY) ||
     (b.capacityBytes ?? -1) - (a.capacityBytes ?? -1) ||
     a.assignedCount - b.assignedCount ||
