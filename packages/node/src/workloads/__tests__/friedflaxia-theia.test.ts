@@ -34,6 +34,8 @@ function fakeModel(
     outputToken?: number;
     /** Vary the prediction per forward to prevent stability from firing. */
     outputTokenForCall?: (call: number) => number;
+    /** Distinct top-1 probabilities per absolute token position, for order checks. */
+    probabilityForPosition?: (position: number) => number;
     loraExpert?: string;
     eosId?: number;
   } = {},
@@ -58,10 +60,14 @@ function fakeModel(
       const rows = Array.from(positions as number[]);
       const tokenIds: number[] = [];
       const probabilities: number[] = [];
-      for (const _row of rows) {
+      for (const row of rows) {
         for (let index = 0; index < topK; index += 1) {
           tokenIds.push(index === 0 ? predicted : 0);
-          probabilities.push(index === 0 ? 0.9 : 0.1 / Math.max(1, topK - 1));
+          probabilities.push(
+            index === 0
+              ? (options.probabilityForPosition?.(row) ?? 0.9)
+              : 0.1 / Math.max(1, topK - 1),
+          );
         }
       }
       return {
@@ -261,6 +267,33 @@ describe('theia executor', () => {
     // The last span reaches the canvas end, so it grows into the block tail.
     expect(result.deltas?.[1].ops[0]).toMatchObject({ span: [9, 13] });
     expect((result.deltas?.[1].ops[0].text ?? '').length).toBe(23);
+  });
+
+  it('attaches 32 finite token probabilities in span-token order (SPEC T1)', async () => {
+    const model = fakeModel();
+    const promptLength = buildChatTokens(model, payload().messages).length;
+    const probabilityForPosition = (position: number): number =>
+      0.2 + ((position - promptLength) % 32) * 0.02;
+    const modelWithProbs = fakeModel({ probabilityForPosition });
+    const result = await runTheiaInference(
+      modelWithProbs,
+      payload({
+        canvas: {
+          version: 7,
+          text: 'x'.repeat(32),
+          spans: [{ id: 'a', start: 0, end: 32, open: true }],
+        },
+      }),
+    );
+    expect(result.deltas).toHaveLength(1);
+    const op = result.deltas?.[0].ops[0];
+    expect(op?.kind).toBe('replace');
+    expect(op?.tokenProbs).toHaveLength(32);
+    expect(op?.tokenProbs?.every((p) => Number.isFinite(p) && p >= 0 && p <= 1)).toBe(true);
+    // Slot i is the top-1 probability recorded for the i-th token of the span.
+    expect(op?.tokenProbs).toEqual(
+      Array.from({ length: 32 }, (_unused, offset) => probabilityForPosition(promptLength + offset)),
+    );
   });
 
   it('does not duplicate closed text when a span is followed by content', async () => {

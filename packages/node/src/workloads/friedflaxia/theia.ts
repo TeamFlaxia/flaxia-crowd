@@ -212,6 +212,12 @@ interface DenoisedChunk {
   stable: boolean;
   /** `<|im_end|>` was committed at the leftmost open position: stop. */
   eos: boolean;
+  /**
+   * Top-1 probability for each of the 32 block positions, in position order.
+   * Positions never predicted (short chunk or EOS padding) use the chunk
+   * confidence, so every slot is a finite value in `[0, 1]`.
+   */
+  tokenProbs: number[];
 }
 
 interface DenoiseChunkParams {
@@ -290,7 +296,13 @@ async function denoiseChunk(
     positions.push(position);
   }
   if (positions.length === 0) {
-    return { steps: 0, confidence: 0, stable: true, eos: false };
+    return {
+      steps: 0,
+      confidence: 0,
+      stable: true,
+      eos: false,
+      tokenProbs: new Array<number>(THEIA_BLOCK_SIZE).fill(0),
+    };
   }
 
   const blockEnd = Math.min(tokens.length, end + SPAN_CONTEXT_TOKENS);
@@ -305,9 +317,13 @@ async function denoiseChunk(
   let eos = false;
   let eosPosition = -1;
   let stable = false;
+  // Indexed by chunk-relative position. A slot is filled when its token is
+  // committed, then normalized into the 32-long block-level array below.
+  const committedProbs: Array<number | undefined> = new Array(THEIA_BLOCK_SIZE);
 
   const commit = (row: TopOneRow): void => {
     tokens[row.position] = row.token;
+    committedProbs[row.position - start] = row.probability;
     confidenceSum += row.probability;
     confidenceCount += 1;
     if (stopsGeneration(row, remaining, params.eosId)) {
@@ -396,17 +412,29 @@ async function denoiseChunk(
     stable = true;
   }
   padAfterStop();
+  const confidence = clampConfidence(confidenceCount > 0 ? confidenceSum / confidenceCount : 0);
+  // Theia's ensemble validator requires one finite [0, 1] probability per
+  // block position, even for padded or never-predicted slots.
+  const tokenProbs = Array.from({ length: THEIA_BLOCK_SIZE }, (_unused, offset) =>
+    safeProbability(committedProbs[offset] ?? confidence, confidence),
+  );
 
   return {
     steps: stepsRun,
-    confidence: confidenceCount > 0 ? confidenceSum / confidenceCount : 0,
+    confidence,
     stable,
     eos,
+    tokenProbs,
   };
 }
 
 function clampConfidence(value: number): number {
   if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+function safeProbability(value: number, fallback: number): number {
+  if (!Number.isFinite(value)) return clampConfidence(fallback);
   return Math.min(1, Math.max(0, value));
 }
 
@@ -591,6 +619,10 @@ export async function runTheiaInference(
   }
 
   const deltas: TheiaDelta[] = [];
+  // Absolute token position -> top-1 probability recorded when it committed.
+  // Deltas need a 32-slot probability vector in span-token order; positions
+  // outside a chunk fall back to the block confidence.
+  const tokenProbsByPosition = new Map<number, number>();
   const round = payload.round ?? 0;
   const expertName = expert ?? 'base';
   let stepsRun = 0;
@@ -603,7 +635,7 @@ export async function runTheiaInference(
     ) {
       break;
     }
-    let blockConfidence = 0;
+    let blockConfidenceSum = 0;
     let blockTokens = 0;
     let blockComplete = true;
     // Long spans (or a block extended past 32 tokens) are generated left to
@@ -631,11 +663,17 @@ export async function runTheiaInference(
         blockComplete = false;
         break;
       }
+      for (let offset = 0; offset < denoised.tokenProbs.length; offset += 1) {
+        tokenProbsByPosition.set(promptLength + chunkStart + offset, denoised.tokenProbs[offset]);
+      }
       const count = chunkEnd - chunkStart;
-      blockConfidence += denoised.confidence * count;
+      blockConfidenceSum += denoised.confidence * count;
       blockTokens += count;
     }
     if (!blockComplete) break;
+    const blockConfidence = clampConfidence(
+      blockTokens > 0 ? blockConfidenceSum / blockTokens : 0,
+    );
 
     for (const [index, entry] of block.spans.entries()) {
       if (deltas.length >= MAX_THEIA_RESULT_DELTAS) break;
@@ -658,8 +696,20 @@ export async function runTheiaInference(
         expert: expertName,
         baseVersion: canvas.version,
         round,
-        ops: [{ kind: 'replace', span: [entry.span.start, entry.span.end], text }],
-        confidence: clampConfidence(blockTokens > 0 ? blockConfidence / blockTokens : 0),
+        ops: [
+          {
+            kind: 'replace',
+            span: [entry.span.start, entry.span.end],
+            text,
+            tokenProbs: Array.from({ length: THEIA_BLOCK_SIZE }, (_unused, offset) =>
+              safeProbability(
+                tokenProbsByPosition.get(promptLength + entry.start + offset) ?? blockConfidence,
+                blockConfidence,
+              ),
+            ),
+          },
+        ],
+        confidence: blockConfidence,
       };
       // The node must produce exactly what the host guard accepts.
       if (!isTheiaDelta(delta, canvas)) continue;
