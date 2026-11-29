@@ -228,9 +228,10 @@ describe('theia canvas tokenization', () => {
 });
 
 describe('theia span decoding', () => {
-  it('ignores a leading EOS but stops at the first EOS after content', () => {
+  it('drops EOS padding even when it sits between committed content', () => {
     const model = fakeModel();
-    expect(decodeSpan(model, [2, 88, 88, 2, 88], 0, 5, 2)).toBe('XX');
+    // EOS at a non-leftmost position is padding, not an end-of-answer marker.
+    expect(decodeSpan(model, [2, 88, 88, 2, 88], 0, 5, 2)).toBe('XXX');
     expect(decodeSpan(model, [2, 2, 2], 0, 3, 2)).toBe('');
   });
 
@@ -511,6 +512,120 @@ describe('theia executor', () => {
     expect(ids).toContain(2);
     expect(ids[ids.length - 1]).not.toBe(2);
     expect(ids.length).toBeGreaterThan(0);
+  });
+});
+
+describe('theia generate block cap and EOS padding', () => {
+  interface Prediction {
+    token: number;
+    probability: number;
+  }
+
+  /** A top-1 prediction per still-masked position, recomputed on each forward. */
+  function predictingModel(
+    predict: (forward: number, position: number) => Prediction,
+    eosId: number = SPECIALS['<|im_end|>'],
+  ): DllmModel & { denoise_topk: ReturnType<typeof vi.fn>; calls: number[][] } {
+    let forward = 0;
+    const calls: number[][] = [];
+    const denoise_topk = vi.fn(
+      (
+        _tokens: Uint32Array | number[],
+        positions: Uint32Array | number[],
+        _blockStart: number,
+        _blockEnd: number,
+        topK: number,
+      ): DllmTopKOutput => {
+        const rows = Array.from(positions as number[]);
+        calls.push(rows);
+        const step = forward;
+        forward += 1;
+        const tokenIds: number[] = [];
+        const probabilities: number[] = [];
+        for (const position of rows) {
+          const { token, probability } = predict(step, position);
+          for (let index = 0; index < topK; index += 1) {
+            tokenIds.push(index === 0 ? token : 0);
+            probabilities.push(index === 0 ? probability : 0.01);
+          }
+        }
+        return {
+          positions: rows,
+          tokenIds,
+          probabilities,
+          confidence: rows.map(() => 0.9),
+          vocabSize: 200,
+          topK,
+        };
+      },
+    );
+    return {
+      encode: vi.fn((text: string) => Uint32Array.from(Array.from(text, (c) => c.codePointAt(0) ?? 0))),
+      decode: vi.fn((ids: Uint32Array | number[]) =>
+        Array.from(ids as number[])
+          .filter((id) => !Object.values(SPECIALS).includes(id))
+          .map((id) => String.fromCodePoint(id))
+          .join(''),
+      ),
+      token_id: vi.fn((token: string) => SPECIALS[token]),
+      eos_token_id: vi.fn(() => eosId),
+      free: vi.fn(),
+      loraRank: vi.fn(() => undefined),
+      loraExpert: vi.fn(() => undefined),
+      denoise_topk,
+      calls,
+    } as never;
+  }
+
+  it('commits a whole 32-token block with real forwards while the budget remains', async () => {
+    // Predictions differ on every forward, so only the per-block cap could
+    // batch-finalize the tail from the last prediction.
+    const model = predictingModel((forward) => ({ token: 88 + forward, probability: 0.9 }));
+    const result = await runTheiaInference(
+      model,
+      payload({ phase: 'generate', canvas: undefined, maxNewTokens: 64, steps: 8 }),
+    );
+    const block = Array.from({ length: 32 }, (_, index) => 32 - index);
+    // `steps: 8` is only a host hint here: each forward still sees one fewer
+    // masked position, so no tail was committed from a single final prediction.
+    expect(model.calls.map((positions) => positions.length)).toEqual([...block, ...block]);
+    expect(model.calls).toHaveLength(64);
+    expect(result.steps).toBe(64);
+    expect(result.output).toHaveLength(64);
+  });
+
+  it('ignores EOS committed at a non-leftmost position', async () => {
+    const eosId = SPECIALS['<|im_end|>'];
+    let promptLength = 0;
+    const model = predictingModel((_forward, position) => ({
+      token: position === promptLength + 4 ? eosId : 88,
+      probability: position === promptLength + 4 ? 0.99 : 0.5,
+    }));
+    promptLength = buildChatTokens(model, payload().messages).length;
+    const result = await runTheiaInference(
+      model,
+      payload({ phase: 'generate', canvas: undefined, maxNewTokens: 32, steps: 32 }),
+    );
+    expect(model.calls.length).toBeGreaterThan(1);
+    // Position 4 is padding; content after it survives.
+    expect(result.output).toBe('X'.repeat(31));
+  });
+
+  it('stops when the leftmost uncommitted position commits EOS', async () => {
+    const eosId = SPECIALS['<|im_end|>'];
+    let promptLength = 0;
+    const model = predictingModel((_forward, position) => ({
+      token: position === promptLength ? eosId : 88,
+      probability: position === promptLength ? 0.99 : 0.5,
+    }));
+    promptLength = buildChatTokens(model, payload().messages).length;
+    const result = await runTheiaInference(
+      model,
+      payload({ phase: 'generate', canvas: undefined, maxNewTokens: 32, steps: 32 }),
+    );
+    expect(model.calls).toHaveLength(1);
+    expect(result.steps).toBe(1);
+    expect(result.output).toBe('');
   });
 });
 

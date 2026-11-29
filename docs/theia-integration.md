@@ -110,15 +110,18 @@ order. The block advances to the next 32-token block only when it is
    one from the immediately preceding forward. The remaining positions are then
    committed in confidence order (highest probability first) during that same
    forward.
-3. **`<|im_end|>` committed** — generation stops entirely; no later block is
-   started.
+3. **`<|im_end|>` committed at the leftmost uncommitted position** — generation
+   stops entirely; no later block is started. EOS at any other position in the
+   block is padding and does not stop the run.
 4. **Global forward budget exhausted** — `maxSteps` (default 128) counts every
    forward across all blocks, so the node stops when it reaches zero.
 
-The per-block `steps` cap (default 8) is a last-resort, block-local variant of
-(4): if it is hit before any other rule fires, the remaining positions are
-finalized from the last forward in confidence order so a mask token never
-leaks into an answer or a delta. In all cases, the following forwards use the
+The `steps` hint (default 8) is a per-block forward cap for `phase: 'denoise'`
+only. In `phase: 'generate'` the block cap is the full response budget
+(`min(maxNewTokens, remaining maxSteps)`), so all positions of a 32-token block
+are committed by real forwards; falling back to the last forward's prediction
+happens only when the global budget is actually exhausted. Either way, a mask
+token never leaks into an answer or a delta, and the following forwards use the
 next 32-token block; a block never reopens after it is left.
 
 The pinned model is `qwen3-0.6b-diffusion-bd3lm` (Q4_0, SHA-256 pinned in the

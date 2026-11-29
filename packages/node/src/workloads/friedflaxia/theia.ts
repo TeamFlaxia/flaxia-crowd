@@ -210,7 +210,7 @@ interface DenoisedChunk {
   confidence: number;
   /** Stop rule reached; the caller may advance to the next 32-token block. */
   stable: boolean;
-  /** `<|im_end|>` was committed, so no later block may be generated. */
+  /** `<|im_end|>` was committed at the leftmost open position: stop. */
   eos: boolean;
 }
 
@@ -224,6 +224,38 @@ interface DenoiseChunkParams {
   onStep?: () => void | Promise<void>;
 }
 
+/** The top-1 tokens of the still-masked positions after one forward. */
+type StabilitySignature = Map<number, number>;
+
+/** Record one forward's predictions so the next forward can be compared. */
+function stabilitySignature(rows: readonly TopOneRow[]): StabilitySignature {
+  return new Map(rows.map((row) => [row.position, row.token]));
+}
+
+/**
+ * Two consecutive forwards must agree on every still-masked position before
+ * the rest of the block is committed at once.
+ */
+function signaturesMatch(previous: StabilitySignature | undefined, rows: readonly TopOneRow[]): boolean {
+  return (
+    previous !== undefined &&
+    previous.size === rows.length &&
+    rows.every((row) => previous.get(row.position) === row.token)
+  );
+}
+
+/**
+ * EOS only ends the answer at the leftmost still-uncommitted position.
+ * Elsewhere the model emits it as block padding, which must not stop the run.
+ */
+function stopsGeneration(
+  row: TopOneRow,
+  remaining: readonly number[],
+  eosId: number | undefined,
+): boolean {
+  return eosId !== undefined && row.token === eosId && remaining.length > 0 && row.position === remaining[0];
+}
+
 /**
  * Denoise one masked 32-token block with a one-token-per-forward schedule.
  *
@@ -234,11 +266,14 @@ interface DenoiseChunkParams {
  *   2. for `STABILITY_WINDOW` consecutive forwards the top-1 token predicted
  *      for every still-masked position is unchanged — the remaining positions
  *      are then committed in confidence order, or
- *   3. `<|im_end|>` is committed, or
+ *   3. `<|im_end|>` is committed at the leftmost uncommitted position (an EOS
+ *      anywhere else in the block is padding), or
  *   4. the global forward budget is exhausted.
  * The per-block `steps` cap is a last-resort variant of (4): when it is hit the
  * remaining positions are finalized from the last forward as well, so a mask
- * token never leaks into a delta or an answer.
+ * token never leaks into a delta or an answer. For `phase: 'generate'` the
+ * caller sets this cap to the full response budget, so a 32-token block is
+ * always committed by real forwards while the global budget remains.
  */
 async function denoiseChunk(
   model: DllmModel,
@@ -263,16 +298,31 @@ async function denoiseChunk(
   let stepsRun = 0;
   let confidenceSum = 0;
   let confidenceCount = 0;
-  let previousSignature: Map<number, number> | undefined;
+  let previousSignature: StabilitySignature | undefined;
   let pending: TopOneRow[] = [];
   let eos = false;
+  let eosPosition = -1;
   let stable = false;
 
   const commit = (row: TopOneRow): void => {
     tokens[row.position] = row.token;
     confidenceSum += row.probability;
     confidenceCount += 1;
-    if (params.eosId !== undefined && row.token === params.eosId) eos = true;
+    if (stopsGeneration(row, remaining, params.eosId)) {
+      eos = true;
+      eosPosition = row.position;
+    }
+  };
+
+  /**
+   * A genuine stop leaves later positions uncommitted. Pad them with EOS so
+   * neither a mask nor discarded content can leak into the decoded answer.
+   */
+  const padAfterStop = (): void => {
+    if (!eos || params.eosId === undefined) return;
+    for (let position = eosPosition + 1; position < end; position += 1) {
+      tokens[position] = params.eosId;
+    }
   };
 
   while (remaining.length > 0 && stepsRun < cap && budget > 0 && !eos) {
@@ -292,17 +342,11 @@ async function denoiseChunk(
     // The previous forward already predicted these same positions. If its
     // top-1 tokens are identical, two consecutive forwards agree and the
     // block has converged.
-    const previous = previousSignature;
-    if (
-      previous !== undefined &&
-      previous.size === rows.length &&
-      rows.every((row) => previous.get(row.position) === row.token)
-    ) {
+    if (signaturesMatch(previousSignature, rows)) {
       // Confidence order is the order of `rows` (top probability first).
-      for (const row of rows) {
-        commit(row);
-        if (eos) break;
-      }
+      // Commit every row: an EOS encountered here may be padding, and stopping
+      // early would leave the rest of the block masked.
+      for (const row of rows) commit(row);
       remaining = [];
       pending = [];
       stable = true;
@@ -320,7 +364,7 @@ async function denoiseChunk(
     }
     remaining = remaining.filter((position) => position !== chosen.position);
     pending = rows.filter((row) => row.position !== chosen.position);
-    previousSignature = new Map(pending.map((row) => [row.position, row.token]));
+    previousSignature = stabilitySignature(pending);
     if (remaining.length === 0) {
       stable = true;
       break;
@@ -330,13 +374,11 @@ async function denoiseChunk(
   if (remaining.length > 0) {
     // Per-block cap or global budget ran out. Finalize from the last forward
     // so no masked token survives in the output.
-    for (const row of pending) {
-      commit(row);
-      if (eos) break;
-    }
+    for (const row of pending) commit(row);
     remaining = [];
     stable = true;
   }
+  padAfterStop();
 
   return {
     steps: stepsRun,
@@ -354,9 +396,11 @@ function clampConfidence(value: number): number {
 /**
  * Decode a generated range, dropping EOS padding.
  *
- * The model can emit newlines and EOS before the real answer and pads the rest
- * of a block with EOS. Leading whitespace/control padding is ignored; the first
- * EOS after real content ends the output.
+ * A block can emit EOS at any position other than the leftmost uncommitted one;
+ * that token is padding and must not truncate the answer. When EOS really ends
+ * generation, `denoiseChunk` pads the rest of the block with EOS as well, so
+ * every EOS in a committed range can be skipped here. Leading whitespace is
+ * also padding until the answer actually starts.
  */
 export function decodeSpan(
   model: DllmModel,
@@ -365,28 +409,20 @@ export function decodeSpan(
   end: number,
   eosId: number | undefined,
 ): string {
-  let begin = start;
-  let stop = end;
+  const ids: number[] = [];
   let sawContent = false;
   for (let position = start; position < end; position += 1) {
     const id = tokens[position];
-    if (eosId !== undefined && id === eosId) {
-      if (sawContent) {
-        stop = position;
-        break;
-      }
-      begin = position + 1;
-      continue;
-    }
+    if (eosId !== undefined && id === eosId) continue;
     if (!sawContent) {
       // A decoded token can be a newline or a space; those are padding until
       // the answer actually starts.
-      const text = model.decode([id]);
-      if (text.trim().length > 0) sawContent = true;
-      else begin = position + 1;
+      if (model.decode([id]).trim().length === 0) continue;
+      sawContent = true;
     }
+    ids.push(id);
   }
-  return model.decode(tokens.slice(begin, stop));
+  return model.decode(ids);
 }
 
 function deltaId(): string {
@@ -467,8 +503,14 @@ export async function runTheiaInference(
       blockStart += THEIA_BLOCK_SIZE
     ) {
       const blockEnd = Math.min(tokens.length, blockStart + THEIA_BLOCK_SIZE);
+      // The block cap is the response budget left, not the host's per-block
+      // `steps` hint. Otherwise an 8-forward cap on a 32-token block would
+      // commit the tail from ONE final prediction, which can contain EOS and
+      // truncate the answer. Only a real global budget exhaustion may fall
+      // back to that last-prediction finalization.
+      const blockCap = Math.min(newTokens, totalBudget - stepsRun);
       const denoised = await denoiseChunk(model, tokens, blockStart, blockEnd, {
-        steps,
+        steps: blockCap,
         budget: totalBudget - stepsRun,
         maskId,
         eosId,
