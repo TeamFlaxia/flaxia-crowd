@@ -52,6 +52,15 @@ describe('friedflaxia embed-gemma', () => {
     expect(onBatch).toHaveBeenCalledTimes(1);
   });
 
+  it('stops embedding before the next text once cancelled', async () => {
+    const model = fakeModel(unitEmbedding());
+    let encoded = 0;
+    await expect(
+      embedTexts(model, ['a', 'b', 'c', 'd'], 768, undefined, () => ++encoded > 2),
+    ).rejects.toThrow(/cancelled/);
+    expect(model.encode).toHaveBeenCalledTimes(2);
+  });
+
   it('caps a sequence at the token budget and restores EOS', async () => {
     const ids = new Uint32Array(10);
     for (let index = 0; index < ids.length; index += 1) ids[index] = index + 3;

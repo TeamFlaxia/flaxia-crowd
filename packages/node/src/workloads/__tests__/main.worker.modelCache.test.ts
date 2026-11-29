@@ -281,3 +281,79 @@ describe('main.worker idle cache eviction', () => {
     await running;
   });
 });
+
+describe('main.worker non-streaming cancellation', () => {
+  beforeEach(() => {
+    mocks.snapshotEntries = [];
+    mocks.releaseCache.mockReset();
+    mocks.waitForSlot.mockReset().mockResolvedValue(undefined);
+    mocks.handleTheiaInference.mockReset();
+  });
+
+  it('stops an in-flight theia task on abort and accepts the next task', async () => {
+    mocks.handleTheiaInference.mockImplementation(
+      async (_payload: unknown, _onStep: unknown, _model: unknown, isCancelled?: () => boolean) => {
+        // Stand in for a long denoise loop that polls the explicit check.
+        for (let i = 0; i < 100_000; i += 1) {
+          await Promise.resolve();
+          if (isCancelled?.()) throw new Error('theia-inference: cancelled by the coordinator');
+        }
+        return { output: 'unreachable' };
+      },
+    );
+
+    const posts: any[] = [];
+    const selfObj = await bootWorker(posts);
+    const task = selfObj.onmessage({
+      data: { id: 'theia-cancel', workload: 'theia-inference', payload: {} },
+    });
+    await flushMicrotasks();
+    await selfObj.onmessage({
+      data: { id: 'theia-cancel', type: 'abort', reason: 'peer failed' },
+    });
+    await task;
+
+    expect(posts).toContainEqual(
+      expect.objectContaining({ type: 'error', id: 'theia-cancel' }),
+    );
+    expect(posts.find((post) => post.type === 'done')).toBeUndefined();
+    // The explicit boolean check reached the workload handler.
+    expect(typeof mocks.handleTheiaInference.mock.calls[0][3]).toBe('function');
+
+    // The aborted task released its worker state: a new task completes.
+    mocks.handleTheiaInference.mockResolvedValue({ output: 'ok' });
+    await selfObj.onmessage({
+      data: { id: 'after-cancel', workload: 'theia-inference', payload: {} },
+    });
+    expect(posts).toContainEqual(
+      expect.objectContaining({ type: 'done', id: 'after-cancel' }),
+    );
+  });
+
+  it('surfaces the abort reason through the non-streaming step callback', async () => {
+    mocks.handleTheiaInference.mockImplementation(
+      async (_payload: unknown, onStep: () => Promise<void>) => {
+        await onStep(); // before the abort: no throw
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        await onStep(); // after the abort: throws the coordinator's reason
+        return { output: 'unreachable' };
+      },
+    );
+
+    const posts: any[] = [];
+    const selfObj = await bootWorker(posts);
+    const task = selfObj.onmessage({
+      data: { id: 'theia-reason', workload: 'theia-inference', payload: {} },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    await selfObj.onmessage({
+      data: { id: 'theia-reason', type: 'abort', reason: 'peer failed' },
+    });
+    await task;
+
+    expect(posts).toContainEqual(
+      expect.objectContaining({ type: 'error', id: 'theia-reason', error: 'peer failed' }),
+    );
+    expect(posts.find((post) => post.type === 'done')).toBeUndefined();
+  });
+});

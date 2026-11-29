@@ -721,3 +721,40 @@ describe('theia expert pins at the workload boundary', () => {
     expect(loadDllmMock).toHaveBeenCalledWith('code');
   });
 });
+
+describe('theia cancellation', () => {
+  const generate = () =>
+    payload({ phase: 'generate', canvas: undefined, maxNewTokens: 64, maxSteps: 4096 });
+
+  it('does not start a forward once the coordinator asked to abort', async () => {
+    const model = fakeModel({ outputTokenForCall: (call) => 88 + call });
+    await expect(
+      runTheiaInference(model, generate(), { isCancelled: () => true }),
+    ).rejects.toThrow(/cancelled/);
+    expect(model.denoise_topk).not.toHaveBeenCalled();
+  });
+
+  it('stops on the next loop boundary after an abort lands mid-run', async () => {
+    const model = fakeModel({ outputTokenForCall: (call) => 88 + call });
+    let steps = 0;
+    await expect(
+      runTheiaInference(model, generate(), {
+        onStep: () => { steps += 1; },
+        isCancelled: () => steps >= 2,
+      }),
+    ).rejects.toThrow(/cancelled/);
+    // Two forwards completed (one token committed per forward), then the
+    // boundary check fired instead of running a third — no 4096-step drain.
+    expect(model.denoise_topk).toHaveBeenCalledTimes(2);
+  });
+
+  it('passes the cancellation callback through the workload handler', async () => {
+    const model = fakeModel({ outputTokenForCall: (call) => 88 + call });
+    const isCancelled = vi.fn(() => true);
+    await expect(
+      handleTheiaInference(generate(), undefined, model, isCancelled),
+    ).rejects.toThrow(/cancelled/);
+    expect(isCancelled).toHaveBeenCalled();
+    expect(model.denoise_topk).not.toHaveBeenCalled();
+  });
+});

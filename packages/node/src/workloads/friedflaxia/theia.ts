@@ -69,6 +69,19 @@ const SPAN_CONTEXT_TOKENS = 32;
 export interface TheiaDenoiseOptions {
   /** Called between denoise steps. */
   onStep?: () => void | Promise<void>;
+  /**
+   * True once the coordinator asked to abort this task. Checked between
+   * forwards so a non-streaming run stops promptly instead of consuming the
+   * whole `maxSteps` budget.
+   */
+  isCancelled?: () => boolean;
+}
+
+/** Bail out of a denoise loop as soon as the coordinator asks us to stop. */
+function throwIfCancelled(isCancelled: (() => boolean) | undefined): void {
+  if (isCancelled?.()) {
+    throw new Error('theia-inference: cancelled by the coordinator');
+  }
 }
 
 export interface TheiaSpanTokens {
@@ -228,6 +241,7 @@ interface DenoiseChunkParams {
   maskId: number;
   eosId?: number;
   onStep?: () => void | Promise<void>;
+  isCancelled?: () => boolean;
   /** Reuses the committed block/KV prefix across rounds on one canvas. */
   session?: DllmSessionHandle;
 }
@@ -344,6 +358,8 @@ async function denoiseChunk(
   };
 
   while (remaining.length > 0 && stepsRun < cap && budget > 0 && !eos) {
+    // Never start another forward once the coordinator asked us to stop.
+    throwIfCancelled(params.isCancelled);
     const denoiseStarted = performance.now();
     const out = params.session
       ? params.session.denoiseTopK(model, tokens, remaining, start, blockEnd, THEIA_TOPK)
@@ -363,6 +379,10 @@ async function denoiseChunk(
     stepsRun += 1;
     budget -= 1;
     await params.onStep?.();
+    // An abort can land while the forward runs. The worker's `onStep` already
+    // throws with the coordinator's reason; this check also protects callers
+    // that inject their own step callback (or none at all).
+    throwIfCancelled(params.isCancelled);
 
     const rows: TopOneRow[] = remaining.map((position, row) => ({
       position,
@@ -549,6 +569,7 @@ export async function runTheiaInference(
       blockStart < tokens.length && stepsRun < totalBudget && !eosCommitted;
       blockStart += THEIA_BLOCK_SIZE
     ) {
+      throwIfCancelled(options.isCancelled);
       const blockEnd = Math.min(tokens.length, blockStart + THEIA_BLOCK_SIZE);
       // The block cap is the response budget left, not the host's per-block
       // `steps` hint. Otherwise an 8-forward cap on a 32-token block would
@@ -562,6 +583,7 @@ export async function runTheiaInference(
         maskId,
         eosId,
         onStep: options.onStep,
+        isCancelled: options.isCancelled,
         session: options.session,
       });
       stepsRun += denoised.steps;
@@ -628,6 +650,7 @@ export async function runTheiaInference(
   let stepsRun = 0;
   let eosCommitted = false;
   for (const block of blocks) {
+    throwIfCancelled(options.isCancelled);
     if (
       deltas.length >= MAX_THEIA_RESULT_DELTAS ||
       stepsRun >= totalBudget ||
@@ -642,6 +665,7 @@ export async function runTheiaInference(
     // right in 32-token chunks, so every forward matches the training block.
     // Do not start the next chunk until this one has stabilized.
     for (let chunkStart = block.start; chunkStart < block.end; chunkStart += THEIA_BLOCK_SIZE) {
+      throwIfCancelled(options.isCancelled);
       if (stepsRun >= totalBudget) {
         blockComplete = false;
         break;
@@ -655,6 +679,7 @@ export async function runTheiaInference(
         maskId,
         eosId,
         onStep: options.onStep,
+        isCancelled: options.isCancelled,
         session: options.session,
       });
       stepsRun += denoised.steps;

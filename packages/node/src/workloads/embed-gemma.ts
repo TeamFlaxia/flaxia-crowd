@@ -43,7 +43,9 @@ export async function handleEmbedGemma(
   payload: EmbedGemmaPayload,
   /** Called between model calls. */
   onBatch?: () => void | Promise<void>,
+  /** True once the coordinator asked to abort this task. */
+  isCancelled?: () => boolean,
 ): Promise<EmbedGemmaResult> {
   const { texts, dimensions } = validatePayload(payload);
-  return handleFriedFlaxiaEmbedGemma({ texts, dimensions }, onBatch);
+  return handleFriedFlaxiaEmbedGemma({ texts, dimensions }, onBatch, isCancelled);
 }

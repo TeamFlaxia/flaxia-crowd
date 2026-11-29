@@ -21,6 +21,7 @@ export async function handleTheiaInference(
   payload: unknown,
   onStep?: () => void | Promise<void>,
   model?: DllmModel,
+  isCancelled?: () => boolean,
 ): Promise<TheiaInferenceResult> {
   if (!isTheiaInferencePayload(payload)) {
     throw new PermanentTaskError('theia-inference: invalid payload', 'INVALID_PAYLOAD');
@@ -59,6 +60,7 @@ export async function handleTheiaInference(
   }
   return runTheiaInference(loaded, payload as TheiaInferencePayload, {
     onStep,
+    isCancelled,
     modelId: DLLM_MODEL_ID,
     session,
   });

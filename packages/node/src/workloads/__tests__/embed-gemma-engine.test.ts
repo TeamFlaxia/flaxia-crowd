@@ -34,6 +34,7 @@ describe('embed-gemma engine selection', () => {
     expect(handleFriedFlaxiaEmbedGemma).toHaveBeenCalledWith(
       { texts: ['hello'], dimensions: 256 },
       undefined,
+      undefined,
     );
     expect(result).toBe(expected);
   });

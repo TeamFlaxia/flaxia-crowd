@@ -99,10 +99,12 @@ export async function embedTexts(
   texts: string[],
   dimensions: number,
   onBatch?: () => void | Promise<void>,
+  isCancelled?: () => boolean,
 ): Promise<number[][]> {
   const vectors: number[][] = [];
   const eos = loaded.eos_token_id?.();
   for (const text of texts) {
+    if (isCancelled?.()) throw new Error('embed-gemma: cancelled by the coordinator');
     const ids = limitTokenIds(loaded.encode(text, true), eos);
     const embedding = loaded.embed(ids);
     if (embedding.length !== FRIEDFLAXIA_EMBED_GEMMA.dimensions) {
@@ -137,12 +139,13 @@ export function limitTokenIds(
 export async function handleFriedFlaxiaEmbedGemma(
   payload: { texts: string[]; dimensions?: EmbedGemmaDimensions },
   onBatch?: () => void | Promise<void>,
+  isCancelled?: () => boolean,
 ): Promise<EmbedGemmaResult> {
   const startedAt = performance.now();
   const dimensions = payload.dimensions ?? (FRIEDFLAXIA_EMBED_GEMMA.dimensions as EmbedGemmaDimensions);
   const loaded = await loadFriedFlaxiaModel();
   const chars = payload.texts.reduce((sum, text) => sum + text.length, 0);
-  const vectors = await embedTexts(loaded, payload.texts, dimensions, onBatch);
+  const vectors = await embedTexts(loaded, payload.texts, dimensions, onBatch, isCancelled);
   console.log(
     `[flaxia-node:worker] embed-gemma texts=${payload.texts.length} chars=${chars} ` +
       `dimensions=${dimensions} ms=${Math.round(performance.now() - startedAt)}`,

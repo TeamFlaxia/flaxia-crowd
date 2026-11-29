@@ -54,6 +54,23 @@ async function waitForCpuSlot(): Promise<void> {
 }
 
 /**
+ * Throw the coordinator's abort reason if this task was asked to stop.
+ *
+ * Streaming workloads observe this through `createTokenSink`; non-streaming
+ * workloads (Theia, embed-gemma) observe it through their `onStep`/`onBatch`
+ * callback and through the explicit `isCancelled` check handed to the handler.
+ */
+function throwIfCancelled(id: string): void {
+  const cancelled = cancelRequested.get(id);
+  if (cancelled !== undefined) throw new Error(cancelled);
+}
+
+/** Cancellation snapshot handed to workloads that never emit tokens. */
+function createCancellationCheck(id: string): () => boolean {
+  return () => cancelRequested.has(id);
+}
+
+/**
  * Token sink for streaming workloads.
  *
  * The cancellation check is synchronous so an abort that arrives mid-stream is
@@ -61,8 +78,7 @@ async function waitForCpuSlot(): Promise<void> {
  */
 function createTokenSink(id: string): (token: string) => Promise<void> {
   const postToken = (token: string): void => {
-    const cancelled = cancelRequested.get(id);
-    if (cancelled !== undefined) throw new Error(cancelled);
+    throwIfCancelled(id);
     self.postMessage({ id, type: 'token', token });
   };
   return async (token: string): Promise<void> => {
@@ -166,6 +182,7 @@ async function runWorkload(
   emitToken: (token: string) => void | Promise<void>,
   hostConfig?: { fileSourceOrigins?: string[]; containerImageOrigins?: string[]; ccRangeOrigins?: string[] },
   yieldToThrottle?: () => void | Promise<void>,
+  isCancelled?: () => boolean,
 ): Promise<unknown> {
   switch (workload) {
     case 'ai-inference': {
@@ -217,12 +234,15 @@ async function runWorkload(
       const gemma = await import('../workloads/embed-gemma');
       cacheReleasers.set(workload, gemma.releaseCache);
       cacheSnapshotters.set(workload, gemma.getModelCacheSnapshot);
-      return await gemma.handleEmbedGemma(payload as any, yieldToThrottle);
+      return await gemma.handleEmbedGemma(payload as any, yieldToThrottle, isCancelled);
     case 'theia-inference':
       const theia = await import('../workloads/theia');
       cacheReleasers.set(workload, theia.releaseCache);
       cacheSnapshotters.set(workload, theia.getModelCacheSnapshot);
-      return await theia.handleTheiaInference(payload, yieldToThrottle);
+      // `onStep` is the throttle yield; `isCancelled` is the explicit stop
+      // signal. Theia emits no tokens, so without it an abort could not reach
+      // the denoise loop until the full forward budget was spent.
+      return await theia.handleTheiaInference(payload, yieldToThrottle, undefined, isCancelled);
     default:
       throw new Error(`Unknown workload type: ${workload}`);
   }
@@ -297,6 +317,15 @@ self.onmessage = async (e: MessageEvent) => {
     const taskStart = performance.now();
     try {
       const emitToken = createTokenSink(id);
+      const isCancelled = createCancellationCheck(id);
+      // Non-streaming workloads call this between model calls. Checking here
+      // lets an abort that arrives during a long forward surface with the
+      // coordinator's reason (not a generic cancellation message).
+      const onStep = async (): Promise<void> => {
+        throwIfCancelled(id);
+        await throttle?.yieldIfOverloaded();
+        throwIfCancelled(id);
+      };
       const fileSourceOrigins = Array.isArray(config?.fileSourceOrigins)
         ? config.fileSourceOrigins.filter((origin: unknown): origin is string => typeof origin === 'string')
         : [];
@@ -311,9 +340,8 @@ self.onmessage = async (e: MessageEvent) => {
         payload,
         emitToken,
         { fileSourceOrigins, containerImageOrigins, ccRangeOrigins },
-        async () => {
-          await throttle?.yieldIfOverloaded();
-        },
+        onStep,
+        isCancelled,
       );
 
       if (!isResultWithinLimit(result)) {

@@ -20,7 +20,11 @@ describe('embed-gemma workload', () => {
       durationMs: 1,
     });
     const result = await handleEmbedGemma({ texts: ['a', 'b'], dimensions: 512 });
-    expect(handleFriedFlaxiaEmbedGemma).toHaveBeenCalledWith({ texts: ['a', 'b'], dimensions: 512 }, undefined);
+    expect(handleFriedFlaxiaEmbedGemma).toHaveBeenCalledWith(
+      { texts: ['a', 'b'], dimensions: 512 },
+      undefined,
+      undefined,
+    );
     expect(result.vectors).toHaveLength(1);
   });
 
