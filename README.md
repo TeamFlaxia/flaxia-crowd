@@ -95,5 +95,9 @@ npm run test      # 全パッケージのテスト
 
 ## ライセンス
 
-MIT
+このリポジトリは AGPL-3.0-only です。詳細は [LICENSE](./LICENSE) を参照してください。
+
+同梱する FriedFlaxia の WASM / JS グルーコード（`packages/node/src/vendor/friedflaxia/`）は
+[MIT ライセンス](https://github.com/TeamFlaxia/friedflaxia/blob/main/LICENSE) です。
+再配布時はそちらのライセンス表記も保持してください。
 ---

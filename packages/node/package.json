@@ -2,6 +2,7 @@
   "name": "@flaxia/node",
   "version": "0.11.7",
   "private": false,
+  "license": "AGPL-3.0-only",
   "main": "dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [

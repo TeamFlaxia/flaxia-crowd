@@ -2,6 +2,7 @@
   "name": "@flaxia/sdk",
   "version": "0.9.1",
   "private": false,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
