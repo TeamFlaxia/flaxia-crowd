@@ -26,12 +26,18 @@ import { PermanentTaskError } from '../../executor/errors';
  * - one base dLLM plus (later) one LoRA adapter per task,
  * - replace-only edits,
  * - BD3LM-style 32-token blocks, one chunk at a time,
- * - low-confidence remasking with greedy top-1 commits,
+ * - one token committed per forward, most-confident position first,
+ * - a block advances only once it is stable (see `denoiseChunk`),
  * - a bounded canvas because block attention is O(tokens²).
  */
 
 /** BD3LM was trained with 32-token blocks. */
 export const THEIA_BLOCK_SIZE = 32;
+/**
+ * Consecutive forwards that must predict the same top-1 token for every
+ * still-masked position before the rest of a block is committed at once.
+ */
+const STABILITY_WINDOW = 2;
 /**
  * The 0.6B validation model was trained at 512 tokens. The prompt plus the
  * padded block must fit; the host keeps a block round small.
@@ -42,9 +48,16 @@ export const THEIA_MAX_CONTEXT_TOKENS = 512;
  * to reject it, so the executor refuses long text up front.
  */
 export const THEIA_MAX_CANVAS_CHARS = 16_000;
-/** Denoise refinement steps per 32-token chunk. */
+/** Per-block forward cap; never more than one token is committed per forward. */
 export const THEIA_DEFAULT_STEPS = 8;
 export const THEIA_MAX_STEPS = 128;
+/**
+ * Global forward budget for one task, across every 32-token block. The SDK
+ * documents `maxSteps` with the same default; the upper bound matches the
+ * submit validator in `packages/sdk/src/theia.ts`.
+ */
+export const THEIA_DEFAULT_TOTAL_STEPS = 128;
+export const THEIA_MAX_TOTAL_STEPS = 4096;
 /** Response budget for `phase: 'generate'`. */
 export const THEIA_DEFAULT_NEW_TOKENS = 64;
 export const THEIA_MAX_NEW_TOKENS = 256;
@@ -184,68 +197,152 @@ export function tokenizeCanvas(model: DllmModel, canvas: TheiaCanvas): TheiaCanv
   return { tokens, spans };
 }
 
+interface TopOneRow {
+  position: number;
+  token: number;
+  probability: number;
+}
+
 interface DenoisedChunk {
+  /** Forwards actually spent on this block. */
   steps: number;
+  /** Mean probability of the tokens committed in this block. */
   confidence: number;
+  /** Stop rule reached; the caller may advance to the next 32-token block. */
+  stable: boolean;
+  /** `<|im_end|>` was committed, so no later block may be generated. */
+  eos: boolean;
+}
+
+interface DenoiseChunkParams {
+  /** Per-block forward cap (clamped by the caller). */
+  steps: number;
+  /** Forwards left in the task's global budget. */
+  budget: number;
+  maskId: number;
+  eosId?: number;
+  onStep?: () => void | Promise<void>;
 }
 
 /**
- * Denoise one masked chunk with the MDLM transfer schedule.
+ * Denoise one masked 32-token block with a one-token-per-forward schedule.
  *
- * `steps` is capped to the number of masked positions: a step that commits
- * nothing would see the identical input and burn a full forward for nothing.
+ * Every forward requests top-k for the still-masked positions and commits the
+ * SINGLE most-confident position. The block is "stabilized" (and the caller may
+ * move to the next 32-token block) when any of these holds:
+ *   1. all positions in the block are committed, or
+ *   2. for `STABILITY_WINDOW` consecutive forwards the top-1 token predicted
+ *      for every still-masked position is unchanged — the remaining positions
+ *      are then committed in confidence order, or
+ *   3. `<|im_end|>` is committed, or
+ *   4. the global forward budget is exhausted.
+ * The per-block `steps` cap is a last-resort variant of (4): when it is hit the
+ * remaining positions are finalized from the last forward as well, so a mask
+ * token never leaks into a delta or an answer.
  */
 async function denoiseChunk(
   model: DllmModel,
   tokens: number[],
   start: number,
   end: number,
-  steps: number,
-  options: TheiaDenoiseOptions,
-  maskId: number,
+  params: DenoiseChunkParams,
 ): Promise<DenoisedChunk> {
   const positions: number[] = [];
   for (let position = start; position < end; position += 1) {
-    tokens[position] = maskId;
+    tokens[position] = params.maskId;
     positions.push(position);
   }
-  if (positions.length === 0) return { steps: 0, confidence: 0 };
+  if (positions.length === 0) {
+    return { steps: 0, confidence: 0, stable: true, eos: false };
+  }
 
-  const totalSteps = Math.max(1, Math.min(steps, positions.length));
-  const baseTransfer = Math.floor(positions.length / totalSteps);
-  const remainder = positions.length % totalSteps;
   const blockEnd = Math.min(tokens.length, end + SPAN_CONTEXT_TOKENS);
+  const cap = Math.max(1, params.steps);
+  let budget = Math.max(0, params.budget);
   let remaining = positions;
+  let stepsRun = 0;
   let confidenceSum = 0;
   let confidenceCount = 0;
-  let stepsRun = 0;
+  let previousSignature: Map<number, number> | undefined;
+  let pending: TopOneRow[] = [];
+  let eos = false;
+  let stable = false;
 
-  for (let step = 0; step < totalSteps && remaining.length > 0; step += 1) {
-    // positions.length / totalSteps >= 1 here, so every step commits at least
-    // one token and no forward is wasted.
-    const transfer = baseTransfer + (step >= totalSteps - remainder ? 1 : 0);
+  const commit = (row: TopOneRow): void => {
+    tokens[row.position] = row.token;
+    confidenceSum += row.probability;
+    confidenceCount += 1;
+    if (params.eosId !== undefined && row.token === params.eosId) eos = true;
+  };
+
+  while (remaining.length > 0 && stepsRun < cap && budget > 0 && !eos) {
     const out = model.denoise_topk(tokens, remaining, start, blockEnd, THEIA_TOPK);
-    const rows = remaining.map((position, row) => ({
+    stepsRun += 1;
+    budget -= 1;
+    await params.onStep?.();
+
+    const rows: TopOneRow[] = remaining.map((position, row) => ({
       position,
       probability: Number(out.probabilities[row * out.topK] ?? 0),
       token: Number(out.tokenIds[row * out.topK] ?? 0),
     }));
     rows.sort((a, b) => b.probability - a.probability || a.position - b.position);
-    const committed = new Set<number>();
-    for (const row of rows.slice(0, transfer)) {
-      tokens[row.position] = row.token;
-      confidenceSum += row.probability;
-      confidenceCount += 1;
-      committed.add(row.position);
+    pending = rows;
+
+    // The previous forward already predicted these same positions. If its
+    // top-1 tokens are identical, two consecutive forwards agree and the
+    // block has converged.
+    const previous = previousSignature;
+    if (
+      previous !== undefined &&
+      previous.size === rows.length &&
+      rows.every((row) => previous.get(row.position) === row.token)
+    ) {
+      // Confidence order is the order of `rows` (top probability first).
+      for (const row of rows) {
+        commit(row);
+        if (eos) break;
+      }
+      remaining = [];
+      pending = [];
+      stable = true;
+      break;
     }
-    remaining = remaining.filter((position) => !committed.has(position));
-    stepsRun += 1;
-    await options.onStep?.();
+
+    // Normal step: exactly one token, the most confident remaining position.
+    const chosen = rows[0];
+    commit(chosen);
+    if (eos) {
+      remaining = [];
+      pending = [];
+      stable = true;
+      break;
+    }
+    remaining = remaining.filter((position) => position !== chosen.position);
+    pending = rows.filter((row) => row.position !== chosen.position);
+    previousSignature = new Map(pending.map((row) => [row.position, row.token]));
+    if (remaining.length === 0) {
+      stable = true;
+      break;
+    }
+  }
+
+  if (remaining.length > 0) {
+    // Per-block cap or global budget ran out. Finalize from the last forward
+    // so no masked token survives in the output.
+    for (const row of pending) {
+      commit(row);
+      if (eos) break;
+    }
+    remaining = [];
+    stable = true;
   }
 
   return {
     steps: stepsRun,
     confidence: confidenceCount > 0 ? confidenceSum / confidenceCount : 0,
+    stable,
+    eos,
   };
 }
 
@@ -333,7 +430,19 @@ export async function runTheiaInference(
   const prompt = buildChatTokens(model, payload.messages);
   const maskId = requireToken(model, '<|mask|>');
   const eosId = model.eos_token_id?.();
-  const steps = Math.max(1, Math.min(payload.steps ?? THEIA_DEFAULT_STEPS, THEIA_MAX_STEPS));
+  // `steps` is a per-block forward cap. Two forwards are needed to observe a
+  // stable top-1 pair, so clamp up to the stability window and down to the
+  // longest possible block.
+  const steps = Math.max(
+    STABILITY_WINDOW,
+    Math.min(payload.steps ?? THEIA_DEFAULT_STEPS, THEIA_MAX_STEPS),
+  );
+  // The global budget is the only cap that spans blocks; the SDK validator
+  // admits up to 4096, so clamp the node to the same bound.
+  const totalBudget = Math.max(
+    1,
+    Math.min(payload.maxSteps ?? THEIA_DEFAULT_TOTAL_STEPS, THEIA_MAX_TOTAL_STEPS),
+  );
   const modelId = options.modelId ?? THEIA_DLLM_MODEL_ID;
 
   if (phase === 'generate') {
@@ -347,19 +456,32 @@ export async function runTheiaInference(
       );
     }
     const tokens = [...prompt, ...new Array(newTokens).fill(maskId)];
-    const denoised = await denoiseChunk(
-      model,
-      tokens,
-      prompt.length,
-      tokens.length,
-      steps,
-      options,
-      maskId,
-    );
+    let stepsRun = 0;
+    let eosCommitted = false;
+    // Walk the response region left to right, one 32-token block at a time.
+    // A block is not left until its own stop rule fires; the response budget
+    // is `newTokens`, the forward budget is `totalBudget`.
+    for (
+      let blockStart = prompt.length;
+      blockStart < tokens.length && stepsRun < totalBudget && !eosCommitted;
+      blockStart += THEIA_BLOCK_SIZE
+    ) {
+      const blockEnd = Math.min(tokens.length, blockStart + THEIA_BLOCK_SIZE);
+      const denoised = await denoiseChunk(model, tokens, blockStart, blockEnd, {
+        steps,
+        budget: totalBudget - stepsRun,
+        maskId,
+        eosId,
+        onStep: options.onStep,
+      });
+      stepsRun += denoised.steps;
+      eosCommitted = denoised.eos;
+      if (!denoised.stable) break;
+    }
     return {
       output: decodeSpan(model, tokens, prompt.length, tokens.length, eosId).trim(),
       model: modelId,
-      steps: denoised.steps,
+      steps: stepsRun,
       expert,
       phase,
       durationMs: Math.round(performance.now() - startedAt),
@@ -410,30 +532,47 @@ export async function runTheiaInference(
   const round = payload.round ?? 0;
   const expertName = expert ?? 'base';
   let stepsRun = 0;
+  let eosCommitted = false;
   for (const block of blocks) {
-    if (deltas.length >= MAX_THEIA_RESULT_DELTAS) break;
+    if (
+      deltas.length >= MAX_THEIA_RESULT_DELTAS ||
+      stepsRun >= totalBudget ||
+      eosCommitted
+    ) {
+      break;
+    }
     let blockConfidence = 0;
     let blockTokens = 0;
+    let blockComplete = true;
     // Long spans (or a block extended past 32 tokens) are generated left to
     // right in 32-token chunks, so every forward matches the training block.
+    // Do not start the next chunk until this one has stabilized.
     for (let chunkStart = block.start; chunkStart < block.end; chunkStart += THEIA_BLOCK_SIZE) {
+      if (stepsRun >= totalBudget) {
+        blockComplete = false;
+        break;
+      }
       const chunkEnd = Math.min(block.end, chunkStart + THEIA_BLOCK_SIZE);
       const absoluteEnd = promptLength + chunkEnd;
       while (working.length < absoluteEnd) working.push(maskId);
-      const denoised = await denoiseChunk(
-        model,
-        working,
-        promptLength + chunkStart,
-        absoluteEnd,
+      const denoised = await denoiseChunk(model, working, promptLength + chunkStart, absoluteEnd, {
         steps,
-        options,
+        budget: totalBudget - stepsRun,
         maskId,
-      );
+        eosId,
+        onStep: options.onStep,
+      });
       stepsRun += denoised.steps;
+      if (denoised.eos) eosCommitted = true;
+      if (!denoised.stable) {
+        blockComplete = false;
+        break;
+      }
       const count = chunkEnd - chunkStart;
       blockConfidence += denoised.confidence * count;
       blockTokens += count;
     }
+    if (!blockComplete) break;
 
     for (const [index, entry] of block.spans.entries()) {
       if (deltas.length >= MAX_THEIA_RESULT_DELTAS) break;

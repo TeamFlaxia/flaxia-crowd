@@ -255,8 +255,13 @@ export type TheiaMergeRule =
 
 /**
  * `generate` runs a complete response (single expert / baseline).
- * `denoise` runs a bounded number of denoise steps over a supplied canvas and
- * returns edit deltas for the host reducer.
+ * `denoise` runs a bounded number of denoise forwards over a supplied canvas
+ * and returns edit deltas for the host reducer.
+ *
+ * Both phases use the same 32-token block schedule: one token is committed per
+ * forward and the block is left only once stabilized (all positions committed,
+ * top-1 predictions unchanged for two consecutive forwards, `<|im_end|>`
+ * committed, or the global `maxSteps` budget exhausted).
  */
 export type TheiaPhase = 'generate' | 'denoise';
 
@@ -324,9 +329,15 @@ export interface TheiaInferencePayload {
   canvas?: TheiaCanvas;
   /** Denoise round number, used for stale detection and freshness decay. */
   round?: number;
-  /** Denoise steps to run in this task (block-round granularity). */
+  /**
+   * Per-32-token-block forward cap (default 8). A normal forward commits one
+   * token; the stabilizing forward commits the remainder in confidence order.
+   * A block advances when all positions are committed, the top-1 set is
+   * unchanged for two consecutive forwards, EOS is committed, or the global
+   * budget is exhausted. Clamped to at least 2 so stability is observable.
+   */
   steps?: number;
-  /** Maximum denoising steps per response (default: 128). */
+  /** Global forward budget for the whole task, across all blocks (default: 128). */
   maxSteps?: number;
   /** Response token budget for `phase: 'generate'` (default 64, max 256). */
   maxNewTokens?: number;
@@ -370,6 +381,7 @@ export interface TheiaInferenceResult {
   /** Denoise round the node executed. */
   round?: number;
   model: string;
+  /** Total forwards actually spent across every 32-token block in this task. */
   steps: number;
   /** LoRA expert served by this task. */
   expert?: string;

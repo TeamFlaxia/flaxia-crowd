@@ -28,8 +28,8 @@ interface TheiaInferencePayload {
   expert?: string;               // LoRA adapter id, e.g. 'code' | 'math' | 'chat'
   canvas?: TheiaCanvas;          // required for phase 'denoise'
   round?: number;                // denoise round (freshness / stale detection)
-  steps?: number;                // denoise steps in this block round
-  maxSteps?: number;             // default 128
+  steps?: number;                // per-32-token-block forward cap, default 8
+  maxSteps?: number;             // global forward budget, default 128
   maxNewTokens?: number;         // generate response budget, default 64
   strength?: number;             // Self-Repulsion λ, default 64
   temperature?: number;          // node-side sampling, default 0.6
@@ -39,10 +39,12 @@ interface TheiaInferencePayload {
 ```
 
 `phase: 'generate'` runs a complete response for one expert (baseline and the
-existing Theia `CrowdInference` path). `phase: 'denoise'` runs `steps` denoise
-steps (default 8) over the supplied canvas (`canvas` is required, and forbidden
-in generate mode) and returns edit deltas for the host reducer. `round` defaults
-to 0. Placement is independent per task; there is no room or session record.
+existing Theia `CrowdInference` path). `phase: 'denoise'` runs at most `maxSteps`
+denoise forwards over the supplied canvas (`canvas` is required, and forbidden
+in generate mode) and returns edit deltas for the host reducer. `steps` is a
+per-block forward cap (default 8), not the number of tokens committed per
+forward: each forward commits exactly one token. `round` defaults to 0.
+Placement is independent per task; there is no room or session record.
 
 ## Node executor
 
@@ -63,13 +65,18 @@ open span tokens with `<|mask|>`, and runs low-confidence remasking with
 - The last span in a block grows into the generated tail **only when it ends at
   the canvas end**; otherwise it keeps its own token count so following text is
   not duplicated. Give the span enough characters for the expected answer.
-- Commits are greedy top-1, most-confident first. `.steps` is per 32-token
-  chunk; `result.steps` reports the total forwards actually spent.
+- Each forward requests top-k for the still-masked positions of the **active**
+  block only and commits the SINGLE most-confident position (tie broken by
+  position order); the stabilizing forward instead commits the remainder in
+  confidence order. The next 32-token block starts only after the current one
+  is stabilized; a forward never denoises positions from two blocks.
 - The prompt plus the padded block must fit `THEIA_MAX_CONTEXT_TOKENS = 512`
   (the validation model's training window). A canvas longer than
   `THEIA_MAX_CANVAS_CHARS = 16_000` is rejected before tokenization.
-- `phase: 'generate'` uses the same loop over a masked response region and stops
-  at `<|im_end|>`. `.maxNewTokens` bounds the response.
+- `phase: 'generate'` walks the response region left to right in 32-token
+  blocks, uses the same per-block loop, and stops at `<|im_end|>`.
+  `maxNewTokens` bounds the response (default 64, max 256);
+  `maxSteps` bounds forwards across all blocks (default 128).
 - Control markers (`<|...|>`) in message or canvas text are rejected: the
   tokenizer matches them verbatim, so allowing them would inject turns.
 - A requested `expert` is served only when the node has a matching pin in
@@ -77,14 +84,42 @@ open span tokens with `<|mask|>`, and runs low-confidence remasking with
   (no retry) instead of falling back to the base model. An adapter-loaded node
   also rejects an expert-less payload. The node never silently returns a
   base-model answer under an expert's name.
-- `maxSteps`, `temperature`, `strength`, `mergeRule` and `theia.preferWarm` are
-  accepted by the contract but not used by this executor. `maxNewTokens`
-  controls the generate response; `steps` is per 32-token chunk.
+- `temperature`, `strength`, `mergeRule` and `theia.preferWarm` are accepted by
+  the contract but not used by this executor. `steps` is a per-block forward
+  cap (clamped to at least 2 so two consecutive forwards can be compared, and
+  at most 128); `result.steps` is the total forwards actually spent.
 - At most `MAX_THEIA_RESULT_DELTAS` (64) deltas are returned per task. A
   replacement is capped at `MAX_THEIA_DELTA_TEXT_CHARS` (512) characters; a
   longer open span must be split by the host.
   `result.model` is the pinned cache id (`qwen3-0.6b-diffusion-bd3lm`), not the
   requested alias.
+
+### Stabilization rule (32-token blocks)
+
+The node processes the response region (generate) or each open-span chunk
+(denoise) in **32-token blocks**, left to right, advancing one step at a time.
+Within the active block, a normal forward commits exactly one token: the
+remaining position with the highest top-1 probability (ties by position order).
+The forward that detects stabilization commits the remainder in confidence
+order. The block advances to the next 32-token block only when it is
+**stabilized**, defined as the first of:
+
+1. **All positions committed** — every token in the block is no longer masked.
+2. **Top-1 set unchanged for 2 consecutive forwards** — for every still-masked
+   position, the predicted top-1 token id from the latest forward equals the
+   one from the immediately preceding forward. The remaining positions are then
+   committed in confidence order (highest probability first) during that same
+   forward.
+3. **`<|im_end|>` committed** — generation stops entirely; no later block is
+   started.
+4. **Global forward budget exhausted** — `maxSteps` (default 128) counts every
+   forward across all blocks, so the node stops when it reaches zero.
+
+The per-block `steps` cap (default 8) is a last-resort, block-local variant of
+(4): if it is hit before any other rule fires, the remaining positions are
+finalized from the last forward in confidence order so a mask token never
+leaks into an answer or a delta. In all cases, the following forwards use the
+next 32-token block; a block never reopens after it is left.
 
 The pinned model is `qwen3-0.6b-diffusion-bd3lm` (Q4_0, SHA-256 pinned in the
 FriedFlaxia manifest). Nodes report it in `modelCache`, so the coordinator's
@@ -197,7 +232,8 @@ and the node has a matching `THEIA_LORA_ADAPTERS` pin.
 }
 ```
 
-`round` is the host's block-round stamp and `steps` is this task's denoise budget.
+`round` is the host's block-round stamp and `steps` is the per-block forward cap;
+`result.steps` is the total forwards actually spent.
 
 ```jsonc
 // GET /crowd/tasks/:id -> result (one expert's proposal)

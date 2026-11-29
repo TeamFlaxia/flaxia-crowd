@@ -29,24 +29,38 @@ const SPECIALS: Record<string, number> = {
   '<|endoftext|>': 4,
 };
 
-function fakeModel(options: { outputToken?: number; loraExpert?: string } = {}): DllmModel & {
+function fakeModel(
+  options: {
+    outputToken?: number;
+    /** Vary the prediction per forward to prevent stability from firing. */
+    outputTokenForCall?: (call: number) => number;
+    loraExpert?: string;
+    eosId?: number;
+  } = {},
+): DllmModel & {
   denoise_topk: ReturnType<typeof vi.fn>;
+  snapshots: number[][];
 } {
   const outputToken = options.outputToken ?? 88; // 'X'
+  let call = 0;
+  const snapshots: number[][] = [];
   const denoise_topk = vi.fn(
     (
-      _tokens: Uint32Array | number[],
+      tokens: Uint32Array | number[],
       positions: Uint32Array | number[],
       _blockStart: number,
       _blockEnd: number,
       topK: number,
     ): DllmTopKOutput => {
+      const predicted = options.outputTokenForCall?.(call) ?? outputToken;
+      call += 1;
+      snapshots.push(Array.from(tokens as number[]));
       const rows = Array.from(positions as number[]);
       const tokenIds: number[] = [];
       const probabilities: number[] = [];
       for (const _row of rows) {
         for (let index = 0; index < topK; index += 1) {
-          tokenIds.push(index === 0 ? outputToken : 0);
+          tokenIds.push(index === 0 ? predicted : 0);
           probabilities.push(index === 0 ? 0.9 : 0.1 / Math.max(1, topK - 1));
         }
       }
@@ -69,11 +83,12 @@ function fakeModel(options: { outputToken?: number; loraExpert?: string } = {}):
         .join(''),
     ),
     token_id: vi.fn((token: string) => SPECIALS[token]),
-    eos_token_id: vi.fn(() => undefined),
+    eos_token_id: vi.fn(() => options.eosId),
     free: vi.fn(),
     loraRank: vi.fn(() => undefined),
     loraExpert: vi.fn(() => options.loraExpert),
     denoise_topk,
+    snapshots,
   } as never;
 }
 
@@ -276,8 +291,8 @@ describe('theia executor', () => {
     );
     expect(result.deltas).toHaveLength(1);
     expect(result.deltas?.[0].ops[0].text).toHaveLength(64);
-    // Two 32-token chunks, each with the default 8 steps.
-    expect(model.denoise_topk).toHaveBeenCalledTimes(16);
+    // Two 32-token chunks; each stabilizes after two forwards.
+    expect(model.denoise_topk).toHaveBeenCalledTimes(4);
   });
 
   it('does not chain spans into an oversized block', async () => {
@@ -371,8 +386,102 @@ describe('theia executor', () => {
     );
     expect(result.phase).toBe('generate');
     expect(result.output).toBe('XXXX');
-    // steps is capped to the four masked positions.
-    expect(result.steps).toBe(4);
+    // Forward 1 commits one token; forward 2 sees an unchanged top-1 set and
+    // commits the remaining three in confidence order.
+    expect(result.steps).toBe(2);
+  });
+
+  it('commits at most one token per forward', async () => {
+    const model = fakeModel({ outputTokenForCall: (call) => 88 + call });
+    const result = await runTheiaInference(
+      model,
+      payload({ phase: 'generate', canvas: undefined, maxNewTokens: 6, steps: 6 }),
+    );
+    // Predictions change every forward, so stability never fires and each
+    // forward sees exactly one fewer masked position.
+    const remaining = model.denoise_topk.mock.calls.map((call) => (call[1] as number[]).length);
+    expect(remaining).toEqual([6, 5, 4, 3, 2, 1]);
+    // Snapshots are taken before each forward: committed count grows by one.
+    const promptLength = buildChatTokens(model, payload().messages).length;
+    const committed = model.snapshots.map(
+      (snapshot) =>
+        snapshot.slice(promptLength).filter((id) => id !== SPECIALS['<|mask|>']).length,
+    );
+    expect(committed).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(result.steps).toBe(6);
+  });
+
+  it('advances to the next 32-token block only after the current block stabilizes', async () => {
+    const model = fakeModel();
+    const promptLength = buildChatTokens(model, payload().messages).length;
+    const result = await runTheiaInference(
+      model,
+      payload({ phase: 'generate', canvas: undefined, maxNewTokens: 64, steps: 8 }),
+    );
+    expect(result.output).toBe('X'.repeat(64));
+    expect(result.steps).toBe(4); // two forwards per 32-token block
+    const calls = model.denoise_topk.mock.calls;
+    expect(calls).toHaveLength(4);
+    const relative = calls.map((call) =>
+      (call[1] as number[]).map((position) => position - promptLength),
+    );
+    expect(relative[0]).toHaveLength(32);
+    expect(relative.slice(0, 2).flat().every((position) => position < 32)).toBe(true);
+    expect(relative.slice(2).flat().every((position) => position >= 32 && position < 64)).toBe(
+      true,
+    );
+  });
+
+  it('honors the global maxSteps budget across blocks', async () => {
+    const model = fakeModel({ outputTokenForCall: (call) => 88 + call });
+    const promptLength = buildChatTokens(model, payload().messages).length;
+    const result = await runTheiaInference(
+      model,
+      payload({
+        phase: 'generate',
+        canvas: undefined,
+        maxNewTokens: 64,
+        steps: 32,
+        maxSteps: 3,
+      }),
+    );
+    expect(result.steps).toBe(3);
+    expect(model.denoise_topk).toHaveBeenCalledTimes(3);
+    const relative = model.denoise_topk.mock.calls.flatMap((call) =>
+      (call[1] as number[]).map((position) => position - promptLength),
+    );
+    // The budget ran out inside the first block, so no second block was opened.
+    expect(Math.max(...relative)).toBeLessThan(32);
+  });
+
+  it('stops generation when <|im_end|> is committed', async () => {
+    const model = fakeModel({ eosId: SPECIALS['<|im_end|>'], outputTokenForCall: (call) => (call === 0 ? 88 : 2) });
+    const result = await runTheiaInference(
+      model,
+      payload({ phase: 'generate', canvas: undefined, maxNewTokens: 64, steps: 8 }),
+    );
+    expect(result.steps).toBe(2);
+    expect(result.output).toBe('X');
+    expect(model.denoise_topk).toHaveBeenCalledTimes(2);
+  });
+
+  it('finishes one denoise chunk before starting the next', async () => {
+    const model = fakeModel({ outputTokenForCall: (call) => 88 + call });
+    const promptLength = buildChatTokens(model, payload().messages).length;
+    const text = 'x'.repeat(64);
+    await runTheiaInference(
+      model,
+      payload({
+        canvas: { version: 0, text, spans: [{ id: 'a', start: 0, end: 64, open: true }] },
+        steps: 4,
+      }),
+    );
+    const relative = model.denoise_topk.mock.calls.map((call) =>
+      (call[1] as number[]).map((position) => position - promptLength),
+    );
+    expect(relative).toHaveLength(8); // four forwards per 32-token chunk
+    expect(relative.slice(0, 4).flat().every((position) => position < 32)).toBe(true);
+    expect(relative.slice(4).flat().every((position) => position >= 32)).toBe(true);
   });
 
   it('rejects control tokens in message content', async () => {
