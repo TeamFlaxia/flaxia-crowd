@@ -24,6 +24,8 @@ export {
   LIGHT_INFERENCE_PLAMO_TRANSLATE_TASK,
   LIGHT_INFERENCE_PLAMO_TRANSLATE_DTYPE,
 } from './client/light-preloader';
+/** Warm the pinned base dLLM after consent (same model used by Theia tasks). */
+export { preloadDllmBase as preloadTheiaBaseModel } from './workloads/friedflaxia/dllm';
 export {
   isAiModelPreloaded,
   preloadAiModel,

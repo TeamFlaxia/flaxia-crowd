@@ -12,7 +12,7 @@ import {
   THEIA_DLLM_MODEL_ID,
   isTheiaDelta,
 } from '@flaxia/sdk';
-import type { DllmModel } from '../../vendor/friedflaxia/types';
+import type { DllmModel, DllmSessionHandle, DllmTiming } from '../../vendor/friedflaxia/types';
 import { PermanentTaskError } from '../../executor/errors';
 
 /**
@@ -222,6 +222,8 @@ interface DenoiseChunkParams {
   maskId: number;
   eosId?: number;
   onStep?: () => void | Promise<void>;
+  /** Reuses the committed block/KV prefix across rounds on one canvas. */
+  session?: DllmSessionHandle;
 }
 
 /** The top-1 tokens of the still-masked positions after one forward. */
@@ -326,7 +328,22 @@ async function denoiseChunk(
   };
 
   while (remaining.length > 0 && stepsRun < cap && budget > 0 && !eos) {
-    const out = model.denoise_topk(tokens, remaining, start, blockEnd, THEIA_TOPK);
+    const denoiseStarted = performance.now();
+    const out = params.session
+      ? params.session.denoiseTopK(model, tokens, remaining, start, blockEnd, THEIA_TOPK)
+      : model.denoise_topk(tokens, remaining, start, blockEnd, THEIA_TOPK);
+    // One line per denoise for the <5s acceptance gate. Only numeric stage
+    // timings, position count and topK are logged: no URLs, keys or token ids.
+    const timing: Partial<DllmTiming> = out.timing ?? {};
+    const forwardMs = timing.forwardMs ?? 0;
+    const logitsMs = timing.logitsMs ?? 0;
+    const topkMs = timing.topkMs ?? 0;
+    const totalMs = timing.totalMs ?? performance.now() - denoiseStarted;
+    console.log(
+      `[flaxia-node:theia] denoise forwardMs=${Math.round(forwardMs)} logitsMs=${Math.round(logitsMs)} ` +
+        `topkMs=${Math.round(topkMs)} totalMs=${Math.round(totalMs)} ` +
+        `positions=${remaining.length} topK=${THEIA_TOPK}`,
+    );
     stepsRun += 1;
     budget -= 1;
     await params.onStep?.();
@@ -435,6 +452,8 @@ function deltaId(): string {
 export interface RunTheiaOptions extends TheiaDenoiseOptions {
   /** Cache identity reported in the result; defaults to the pinned base dLLM. */
   modelId?: string;
+  /** Host-owned dLLM session; reuses the committed prefix across rounds. */
+  session?: DllmSessionHandle;
 }
 
 /**
@@ -515,6 +534,7 @@ export async function runTheiaInference(
         maskId,
         eosId,
         onStep: options.onStep,
+        session: options.session,
       });
       stepsRun += denoised.steps;
       eosCommitted = denoised.eos;
@@ -603,6 +623,7 @@ export async function runTheiaInference(
         maskId,
         eosId,
         onStep: options.onStep,
+        session: options.session,
       });
       stepsRun += denoised.steps;
       if (denoised.eos) eosCommitted = true;

@@ -17,6 +17,37 @@ export class D1MultimodalModel {
     token_id(token: string): number | undefined;
 }
 
+/**
+ * Reusable dLLM denoise session.
+ *
+ * The committed causal prefix/KV cache lives in this handle rather than in
+ * the model, so a host can keep one session per canvas/baseVersion and reuse
+ * it across denoise rounds instead of forwarding the whole 512-token context
+ * on every step. Pass the same `Model` on every call; switching the model or
+ * canvas version requires a fresh session (or `clear()`).
+ */
+export class DllmSession {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Drop every committed prefix row. Call this when the canvas version or
+     * base model changes.
+     */
+    clear(): void;
+    /**
+     * Top-k candidates for one denoise step, reusing the committed prefix.
+     *
+     * Returns the same object shape as `Model.denoise_topk`, including the
+     * `timing` diagnostics used by the host latency log.
+     */
+    denoiseTopK(model: Model, tokens: Uint32Array | number[], positions: Uint32Array | number[], block_start: number, block_end: number, top_k: number): any;
+    constructor();
+    /**
+     * Number of committed causal prefix positions (0 before the first step).
+     */
+    prefixLen(): number;
+}
+
 export class Model {
     free(): void;
     [Symbol.dispose](): void;
@@ -92,6 +123,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_d1multimodalmodel_free: (a: number, b: number) => void;
+    readonly __wbg_dllmsession_free: (a: number, b: number) => void;
     readonly __wbg_model_free: (a: number, b: number) => void;
     readonly __wbg_multimodalmodel_free: (a: number, b: number) => void;
     readonly d1multimodalmodel_bos_token_id: (a: number) => number;
@@ -102,6 +134,10 @@ export interface InitOutput {
     readonly d1multimodalmodel_metadata_f32: (a: number, b: number, c: number) => number;
     readonly d1multimodalmodel_new: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly d1multimodalmodel_token_id: (a: number, b: number, c: number) => number;
+    readonly dllmsession_clear: (a: number) => void;
+    readonly dllmsession_denoiseTopK: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
+    readonly dllmsession_new: () => number;
+    readonly dllmsession_prefixLen: (a: number) => number;
     readonly model_architecture: (a: number) => [number, number];
     readonly model_bos_token_id: (a: number) => number;
     readonly model_decision: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];

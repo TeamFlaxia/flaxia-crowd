@@ -4,7 +4,11 @@ import { PermanentTaskError } from '../executor/errors';
 import { THEIA_MAX_CANVAS_CHARS } from './friedflaxia/theia';
 import type { DllmModel } from '../vendor/friedflaxia/types';
 import { runTheiaInference } from './friedflaxia/theia';
-import { DLLM_MODEL_ID, loadFriedFlaxiaDllm } from './friedflaxia/dllm';
+import {
+  DLLM_MODEL_ID,
+  acquireDllmSession,
+  loadFriedFlaxiaDllm,
+} from './friedflaxia/dllm';
 
 /**
  * `theia-inference` node entry point.
@@ -30,10 +34,34 @@ export async function handleTheiaInference(
     );
   }
   const expert = (payload as { expert?: unknown }).expert;
+  const injected = model !== undefined;
   const loaded =
     model ??
     (await loadFriedFlaxiaDllm(typeof expert === 'string' ? expert : undefined));
-  return runTheiaInference(loaded, payload as TheiaInferencePayload, { onStep, modelId: DLLM_MODEL_ID });
+  // An injected model is a test seam (no real wasm session); the worker path
+  // keeps one session per base model + canvas/baseVersion and reuses its
+  // committed prefix across rounds.
+  const canvasVersion = (payload as { canvas?: { version?: unknown } }).canvas?.version;
+  let session: Awaited<ReturnType<typeof acquireDllmSession>> | undefined;
+  if (!injected) {
+    try {
+      session = await acquireDllmSession(
+        loaded,
+        typeof canvasVersion === 'string' || typeof canvasVersion === 'number'
+          ? canvasVersion
+          : undefined,
+      );
+    } catch {
+      // A non-wasm test model (or an uninitialised runtime) keeps the original
+      // uncached denoise path; correctness never depends on the cache.
+      session = undefined;
+    }
+  }
+  return runTheiaInference(loaded, payload as TheiaInferencePayload, {
+    onStep,
+    modelId: DLLM_MODEL_ID,
+    session,
+  });
 }
 
 export {

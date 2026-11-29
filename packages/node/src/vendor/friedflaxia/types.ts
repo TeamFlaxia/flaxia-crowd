@@ -9,6 +9,7 @@
 
 import type {
   D1MultimodalModel,
+  DllmSession,
   Model,
   MultimodalModel,
 } from './friedflaxia_wasm';
@@ -57,6 +58,14 @@ export type MultimodalWasmModel = Pick<
 
 export type NudeNetModel = Pick<Model, 'detect' | 'free'>;
 
+/** Per-stage timings returned by the dLLM denoise step (milliseconds). */
+export interface DllmTiming {
+  forwardMs: number;
+  logitsMs: number;
+  topkMs: number;
+  totalMs: number;
+}
+
 /** Top-k candidates returned by the dLLM denoise step. */
 export interface DllmTopKOutput {
   positions: Uint32Array | number[];
@@ -67,7 +76,28 @@ export interface DllmTopKOutput {
   confidence: Float32Array | number[];
   vocabSize: number;
   topK: number;
+  /** Additive timing diagnostics for the host latency gate. */
+  timing?: DllmTiming;
 }
+
+/**
+ * Reusable dLLM session backed by the wasm block/KV prefix cache.
+ *
+ * The generated binding types `model` as the full wasm `Model`, while the
+ * executor only holds the `DllmModel` work surface; the runtime needs just the
+ * engine behind it, so the call signature is narrowed here rather than casting
+ * at every call site.
+ */
+export type DllmSessionHandle = Pick<DllmSession, 'prefixLen' | 'clear' | 'free'> & {
+  denoiseTopK(
+    model: DllmModel,
+    tokens: Uint32Array | number[],
+    positions: Uint32Array | number[],
+    blockStart: number,
+    blockEnd: number,
+    topK: number,
+  ): DllmTopKOutput;
+};
 
 export type DllmModel = Pick<
   Model,

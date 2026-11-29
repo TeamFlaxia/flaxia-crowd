@@ -1,7 +1,7 @@
 import type { NodeModelCacheSnapshot } from '@flaxia/sdk';
 import { FRIEDFLAXIA_DLLM, downloadPinnedModel } from './model-registry';
 import { initFriedFlaxiaWasm } from '../../vendor/friedflaxia/init';
-import type { DllmModel } from '../../vendor/friedflaxia/types';
+import type { DllmModel, DllmSessionHandle } from '../../vendor/friedflaxia/types';
 
 /**
  * Base masked-diffusion model used by `theia-inference`.
@@ -198,10 +198,69 @@ export async function loadFriedFlaxiaDllm(expert?: string): Promise<DllmModel> {
 }
 
 /**
+ * Reusable denoise sessions, keyed by base model + canvas/baseVersion. A
+ * version change gets a new key; a model change (base vs. expert instance)
+ * replaces the entry. The committed prefix itself lives in the wasm session,
+ * so consecutive rounds on one canvas forward only the fresh 32-token block.
+ */
+interface DllmSessionEntry {
+  model: DllmModel;
+  session: DllmSessionHandle;
+  touched: number;
+}
+
+const MAX_DLLM_SESSIONS = 8;
+const dllmSessions = new Map<string, DllmSessionEntry>();
+
+function disposeSession(entry: DllmSessionEntry | undefined): void {
+  if (!entry) return;
+  try {
+    entry.session.free();
+  } catch {}
+}
+
+export async function acquireDllmSession(
+  model: DllmModel,
+  canvasVersion?: string | number,
+): Promise<DllmSessionHandle> {
+  const version = canvasVersion === undefined ? 'generate' : String(canvasVersion);
+  const key = `${DLLM_MODEL_ID}:${version}`;
+  const existing = dllmSessions.get(key);
+  if (existing?.model === model) {
+    existing.touched = Date.now();
+    return existing.session;
+  }
+  disposeSession(existing);
+  dllmSessions.delete(key);
+  const { DllmSession } = await import('../../vendor/friedflaxia/friedflaxia_wasm.js');
+  const session = new DllmSession() as DllmSessionHandle;
+  dllmSessions.set(key, { model, session, touched: Date.now() });
+  // Bound memory when many canvas versions arrive on one node.
+  while (dllmSessions.size > MAX_DLLM_SESSIONS) {
+    const oldest = [...dllmSessions.entries()].sort((a, b) => a[1].touched - b[1].touched)[0];
+    disposeSession(oldest?.[1]);
+    dllmSessions.delete(oldest[0]);
+  }
+  return session;
+}
+
+/** Discard every committed prefix (called with the model cache release). */
+export function releaseDllmSessions(): void {
+  for (const entry of dllmSessions.values()) disposeSession(entry);
+  dllmSessions.clear();
+}
+
+/** Warm the pinned base dLLM. Safe to call after consent, before any task. */
+export async function preloadDllmBase(): Promise<void> {
+  await loadFriedFlaxiaDllm();
+}
+
+/**
  * Evict resident experts. The 342 MB base is kept unless `includeBase` is
  * explicitly set, so an eviction cycle does not trigger a re-download.
  */
 export const releaseCache = (options: { includeBase?: boolean } = {}): void => {
+  releaseDllmSessions();
   expertGeneration += 1;
   for (const entry of expertModels.values()) {
     try {

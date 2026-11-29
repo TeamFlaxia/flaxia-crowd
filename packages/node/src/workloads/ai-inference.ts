@@ -17,6 +17,7 @@ import {
   loadFriedFlaxiaPlamo,
   releaseCache as releaseFriedFlaxiaTextGeneration,
 } from './friedflaxia/text-generation';
+import { preloadDllmBase } from './friedflaxia/dllm';
 import { FRIEDFLAXIA_D1, FRIEDFLAXIA_PLAMO } from './friedflaxia/model-registry';
 import { PermanentTaskError } from '../executor/errors';
 
@@ -129,6 +130,12 @@ export const preloadAiModel = async (request: {
   }
   if (request.task === 'decision') {
     await loadFriedFlaxiaD1();
+    return;
+  }
+  // Hosts call controller.preloadAiModel() after consent to warm the base
+  // dLLM before the first Theia round; no new config or env var is involved.
+  if (request.task === 'theia-inference') {
+    await preloadDllmBase();
     return;
   }
   throw new PermanentTaskError(`ai-preload: unsupported task ${request.task}`, 'UNSUPPORTED_WORKLOAD');

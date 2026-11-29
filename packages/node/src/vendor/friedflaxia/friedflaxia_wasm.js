@@ -152,6 +152,85 @@ export class D1MultimodalModel {
 }
 if (Symbol.dispose) D1MultimodalModel.prototype[Symbol.dispose] = D1MultimodalModel.prototype.free;
 
+/**
+ * Reusable dLLM denoise session.
+ *
+ * The committed causal prefix/KV cache lives in this handle rather than in
+ * the model, so a host can keep one session per canvas/baseVersion and reuse
+ * it across denoise rounds instead of forwarding the whole 512-token context
+ * on every step. Pass the same `Model` on every call; switching the model or
+ * canvas version requires a fresh session (or `clear()`).
+ */
+export class DllmSession {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        DllmSessionFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_dllmsession_free(ptr, 0);
+    }
+    /**
+     * Drop every committed prefix row. Call this when the canvas version or
+     * base model changes.
+     */
+    clear() {
+        wasm.dllmsession_clear(this.__wbg_ptr);
+    }
+    /**
+     * Top-k candidates for one denoise step, reusing the committed prefix.
+     *
+     * Returns the same object shape as `Model.denoise_topk`, including the
+     * `timing` diagnostics used by the host latency log.
+     * @param {Model} model
+     * @param {Uint32Array | number[]} tokens
+     * @param {Uint32Array | number[]} positions
+     * @param {number} block_start
+     * @param {number} block_end
+     * @param {number} top_k
+     * @returns {any}
+     */
+    denoiseTopK(model, tokens, positions, block_start, block_end, top_k) {
+        _assertClass(model, Model);
+        const val3 = +block_start;
+        const val4 = +block_end;
+        const val5 = +top_k;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passArray32ToWasm0(tokens, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray32ToWasm0(positions, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+            throw e;
+        }
+        const ret = wasm.dllmsession_denoiseTopK(this.__wbg_ptr, model.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4, val5);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    constructor() {
+        const ret = wasm.dllmsession_new();
+        this.__wbg_ptr = ret;
+        DllmSessionFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Number of committed causal prefix positions (0 before the first step).
+     * @returns {number}
+     */
+    prefixLen() {
+        const ret = wasm.dllmsession_prefixLen(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+}
+if (Symbol.dispose) DllmSession.prototype[Symbol.dispose] = DllmSession.prototype.free;
+
 export class Model {
     static __wrap(ptr) {
         const obj = Object.create(Model.prototype);
@@ -737,6 +816,10 @@ function __wbg_get_imports() {
                 state0.a = 0;
             }
         },
+        __wbg_now_463ac581d2fc7ea3: function() {
+            const ret = Date.now();
+            return ret;
+        },
         __wbg_queueMicrotask_1e8503a8a690f0a3: function(arg0) {
             const ret = arg0.queueMicrotask;
             return ret;
@@ -777,7 +860,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 59, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 90, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_fa09911287fee351___convert__closures_____invoke___wasm_bindgen_fa09911287fee351___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_fa09911287fee351___JsError___true_);
             return ret;
         },
@@ -827,6 +910,9 @@ function wasm_bindgen_fa09911287fee351___convert__closures_____invoke___js_sys_4
 const D1MultimodalModelFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_d1multimodalmodel_free(ptr, 1));
+const DllmSessionFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_dllmsession_free(ptr, 1));
 const ModelFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_model_free(ptr, 1));
@@ -838,6 +924,12 @@ function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();
     wasm.__wbindgen_externrefs.set(idx, obj);
     return idx;
+}
+
+function _assertClass(instance, klass) {
+    if (!(instance instanceof klass)) {
+        throw new Error(`expected instance of ${klass.name}`);
+    }
 }
 
 const CLOSURE_DTORS = (typeof FinalizationRegistry === 'undefined')

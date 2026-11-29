@@ -2,6 +2,7 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const __wbg_d1multimodalmodel_free: (a: number, b: number) => void;
+export const __wbg_dllmsession_free: (a: number, b: number) => void;
 export const __wbg_model_free: (a: number, b: number) => void;
 export const __wbg_multimodalmodel_free: (a: number, b: number) => void;
 export const d1multimodalmodel_bos_token_id: (a: number) => number;
@@ -12,6 +13,10 @@ export const d1multimodalmodel_encode_image: (a: number, b: number, c: number, d
 export const d1multimodalmodel_metadata_f32: (a: number, b: number, c: number) => number;
 export const d1multimodalmodel_new: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const d1multimodalmodel_token_id: (a: number, b: number, c: number) => number;
+export const dllmsession_clear: (a: number) => void;
+export const dllmsession_denoiseTopK: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
+export const dllmsession_new: () => number;
+export const dllmsession_prefixLen: (a: number) => number;
 export const model_architecture: (a: number) => [number, number];
 export const model_bos_token_id: (a: number) => number;
 export const model_decision: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
