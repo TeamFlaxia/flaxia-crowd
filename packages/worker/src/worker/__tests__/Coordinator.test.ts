@@ -353,6 +353,46 @@ describe('Coordinator', () => {
     expect(stats.lastNoCandidateReason).toContain('expert-capability-mismatch');
   });
 
+  it('reports standby nodes and the Theia subset from fresh, unassigned nodes', async () => {
+    stub = newStub();
+    const now = Date.now();
+    const node = (overrides: Partial<NodeRecord> = {}): NodeRecord => ({
+      id: 'unset',
+      status: 'idle',
+      capabilities: ['ai-inference'],
+      cpuLoad: 0,
+      connectedAt: now,
+      lastPongAt: now,
+      ...overrides,
+    });
+    const nodes = [
+      node({ id: 'standby-theia', capabilities: ['theia-inference'] }),
+      node({ id: 'standby-theia-expert', capabilities: ['theia-inference'], expertCapabilities: ['theia-expert-coder'] }),
+      node({ id: 'standby-plain', capabilities: ['ai-inference', 'vector-embed'] }),
+      node({ id: 'busy-theia', status: 'busy', capabilities: ['theia-inference'], currentTaskId: 'in-flight' }),
+      node({
+        id: 'reserved-theia',
+        capabilities: ['theia-inference'],
+        reservation: { taskId: 'held', generation: 'gen', expiresAt: now + 60_000 },
+      }),
+      node({ id: 'awaiting-pong-theia', capabilities: ['theia-inference'], awaitingPong: true }),
+      node({ id: 'stale-theia', capabilities: ['theia-inference'], lastPongAt: now - STALE_NODE_MS - 1 }),
+    ];
+    await withStorage(async (storage) => {
+      for (const record of nodes) await storage.put(`node:${record.id}`, record);
+      await storage.put('nodes:idle', nodes.map(n => n.id));
+      await storage.put('queue:pending', []);
+      await storage.put('queue:processing', []);
+    });
+
+    const stats = await stub.fetch(`http://internal/queue-stats?tenantId=${TENANT}`)
+      .then(r => r.json() as Promise<{ standbyNodes?: number; standbyTheiaNodes?: number }>);
+    // Three truly idle nodes (two of them Theia-capable); busy, reserved,
+    // reconnecting and stale registrations must not inflate fan-out capacity.
+    expect(stats.standbyNodes).toBe(3);
+    expect(stats.standbyTheiaNodes).toBe(2);
+  });
+
   it('matches a resident LoRA adapter by adapter id when placing an expert task', async () => {
     stub = newStub();
     const coder = await connectNode(

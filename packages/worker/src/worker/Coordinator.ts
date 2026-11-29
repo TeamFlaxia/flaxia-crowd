@@ -984,6 +984,31 @@ export class Coordinator extends DurableObject<Env> {
     return Response.json({ message: "Task submitted", taskId: body.id });
   }
 
+  /**
+   * Nodes that could take work right now ("standby"): registered and in the
+   * scheduler's idle set, with a heartbeat no older than STALE_NODE_MS, no
+   * in-flight/assigned task (including an unexpired reservation), and no
+   * pending first pong after a reconnect. The Theia count is the subset that
+   * advertises `theia-inference`, so a caller can size expert fan-out against
+   * actual spare capacity instead of total registrations.
+   */
+  private async countStandbyNodes(now: number): Promise<{ standbyNodes: number; standbyTheiaNodes: number }> {
+    const idleNodes = await this.getIdleNodes();
+    let standbyNodes = 0;
+    let standbyTheiaNodes = 0;
+    for (const nodeId of idleNodes) {
+      const node = await this.ctx.storage.get<NodeRecord>(`node:${nodeId}`);
+      if (!node) continue;
+      if (!Number.isFinite(node.lastPongAt) || now - node.lastPongAt > STALE_NODE_MS) continue;
+      if (node.awaitingPong === true) continue;
+      if (node.status !== "idle" || node.currentTaskId) continue;
+      if (reservationBlocksAllocation(node.reservation, now)) continue;
+      standbyNodes++;
+      if (node.capabilities.includes("theia-inference")) standbyTheiaNodes++;
+    }
+    return { standbyNodes, standbyTheiaNodes };
+  }
+
   private async handleQueueStats(url: URL): Promise<Response> {
     const tenantId = url.searchParams.get("tenantId");
     if (!tenantId || tenantId.length > 128) return Response.json({ error: "Invalid tenant" }, { status: 400 });
@@ -1013,6 +1038,7 @@ export class Coordinator extends DurableObject<Env> {
       lastAssignmentWaitMs: counters.lastAssignmentWaitMs,
       maxAssignmentWaitMs: counters.maxAssignmentWaitMs,
       updatedAt: counters.updatedAt,
+      ...await this.countStandbyNodes(now),
     };
     return Response.json(stats);
   }

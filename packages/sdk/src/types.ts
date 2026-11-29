@@ -793,6 +793,14 @@ export interface TaskQueueStats {
   lastAssignmentWaitMs: number | null;
   maxAssignmentWaitMs: number | null;
   updatedAt: number | null;
+  /**
+   * Nodes ready for work right now: registered, fresh heartbeat, idle (no
+   * in-flight task or unexpired reservation), and not awaiting a first pong.
+   * Optional so clients talking to an older worker still typecheck.
+   */
+  standbyNodes?: number;
+  /** Subset of {@link standbyNodes} advertising the `theia-inference` workload. */
+  standbyTheiaNodes?: number;
 }
 
 /**
