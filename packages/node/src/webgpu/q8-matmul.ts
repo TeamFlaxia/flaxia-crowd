@@ -105,6 +105,31 @@ fn main(
 }
 `;
 
+// Elementwise gated activation for the GPU-resident SwiGLU chain: silu(a) * b.
+export const SILU_MUL_WGSL = `
+struct Dims {
+  n: u32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: Dims;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= dims.n) {
+    return;
+  }
+  let x = a[i];
+  out[i] = (x / (1.0 + exp(-x))) * b[i];
+}
+`;
+
 // Numeric values from the WebGPU spec; the package's tsconfig does not pull in
 // the DOM WebGPU type definitions.
 const GPU_BUFFER_USAGE = {
@@ -127,6 +152,16 @@ interface Chunk {
   dimsBuf: any;
   bind: any;
   generation: number;
+  // The FFN chain binds its own GPU-resident handles, so its bind groups must
+  // stay separate from the ones used by matmul/matmulGroup.
+  ffnBind?: any;
+  ffnSrc?: any;
+  ffnDst?: any;
+}
+
+interface GpuHandle {
+  buffer: any;
+  cap: number;
 }
 
 interface TensorEntry {
@@ -182,6 +217,10 @@ export class Q8WebGpuBackend {
   private outBuf: any;
   private readBuf: any;
   private generation = 0;
+  private handles = new Map<number, GpuHandle>();
+  private siluPipeline: any;
+  private siluDims = new Uint32Array(4);
+  private siluDimsBuf: any;
 
   private constructor(
     private device: any,
@@ -206,6 +245,15 @@ export class Q8WebGpuBackend {
     this.readBuf = device.createBuffer({
       size: SCRATCH_BYTES,
       usage: GPU_BUFFER_USAGE.COPY_DST | GPU_MAP_READ,
+    });
+    const siluModule = device.createShaderModule({ code: SILU_MUL_WGSL });
+    this.siluPipeline = device.createComputePipeline({
+      layout: 'auto',
+      compute: { module: siluModule, entryPoint: 'main' },
+    });
+    this.siluDimsBuf = device.createBuffer({
+      size: 16,
+      usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
     });
   }
 
@@ -283,6 +331,131 @@ export class Q8WebGpuBackend {
     this.uploadedBytes += wBytes;
     return entry;
   }
+
+  /** GPU-resident scratch buffer, grown on demand and shared across calls. */
+  private handle(id: number, bytes: number): any {
+    let h = this.handles.get(id);
+    if (!h) {
+      h = { buffer: null, cap: 0 };
+      this.handles.set(id, h);
+    }
+    if (!h.buffer || h.cap < bytes) {
+      h.buffer?.destroy();
+      h.buffer = this.device.createBuffer({
+        size: Math.max(16, bytes),
+        usage:
+          GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_DST | GPU_BUFFER_USAGE.COPY_SRC,
+      });
+      h.cap = bytes;
+      for (const t of this.tensors.values()) {
+        for (const c of t.chunks) {
+          c.ffnBind = null;
+          c.ffnSrc = undefined;
+          c.ffnDst = undefined;
+        }
+      }
+    }
+    return h.buffer;
+  }
+
+  /**
+   * One SwiGLU FFN block on the GPU: upload the activations once, dispatch
+   * gate/up, apply silu(gate) * up in a WGSL kernel, dispatch down, and copy
+   * back only the down result. `items` is
+   * `[[key, wPtr, wBytes, rows, cols], ...]` for gate, up and down.
+   */
+  ffnChain = async (
+    items: Array<[string, number, number, number, number]>,
+    actPtr: number,
+    tokens: number,
+    outPtr: number,
+    outBytes: number,
+  ): Promise<boolean> => {
+    if (this.disabled || items.length !== 3) return false;
+    const cols = items[0][4];
+    const actBytes = tokens * cols * 4;
+    if (actBytes > SCRATCH_BYTES || outBytes > SCRATCH_BYTES) return false;
+    try {
+      const tensors: TensorEntry[] = [];
+      for (let i = 0; i < items.length; i += 1) {
+        const [key, wPtr, wBytes, rows, c] = items[i];
+        // `down` consumes the silu buffer, so its columns must match the
+        // gate's rows rather than the block input width.
+        if (i < 2 ? c !== cols : c !== items[0][3]) return false;
+        const tensor = this.ensureTensor(key, wPtr, wBytes, rows, c);
+        if (!tensor) return false;
+        tensors.push(tensor);
+      }
+      const input = this.handle(1, actBytes);
+      const gate = this.handle(2, tokens * tensors[0].rows * 4);
+      const up = this.handle(3, tokens * tensors[1].rows * 4);
+      const act = this.handle(4, tokens * tensors[0].rows * 4);
+      const down = this.handle(5, tokens * tensors[2].rows * 4);
+      this.device.queue.writeBuffer(input, 0, this.f32At(actPtr, tokens * cols));
+      const encoder = this.device.createCommandEncoder();
+      const dispatchMatmul = (t: TensorEntry, srcBuf: any, dstBuf: any) => {
+        for (const chunk of t.chunks) {
+          if (chunk.dims[2] !== tokens) {
+            chunk.dims[2] = tokens;
+            this.device.queue.writeBuffer(chunk.dimsBuf, 0, chunk.dims);
+            chunk.bind = null;
+            chunk.ffnBind = null;
+          }
+          if (!chunk.ffnBind || chunk.ffnSrc !== srcBuf || chunk.ffnDst !== dstBuf) {
+            chunk.ffnBind = this.device.createBindGroup({
+              layout: this.layout,
+              entries: [
+                { binding: 0, resource: { buffer: chunk.dimsBuf } },
+                { binding: 1, resource: { buffer: chunk.wq } },
+                { binding: 2, resource: { buffer: chunk.ws } },
+                { binding: 3, resource: { buffer: srcBuf } },
+                { binding: 4, resource: { buffer: dstBuf } },
+              ],
+            });
+            chunk.ffnSrc = srcBuf;
+            chunk.ffnDst = dstBuf;
+          }
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(this.pipeline);
+          pass.setBindGroup(0, chunk.ffnBind);
+          pass.dispatchWorkgroups(Math.ceil(chunk.n / 32), Math.ceil(tokens / 32), 1);
+          pass.end();
+        }
+      };
+      dispatchMatmul(tensors[0], input, gate);
+      dispatchMatmul(tensors[1], input, up);
+      const n = tokens * tensors[0].rows;
+      this.siluDims[0] = n;
+      this.device.queue.writeBuffer(this.siluDimsBuf, 0, this.siluDims);
+      const siluBind = this.device.createBindGroup({
+        layout: this.siluPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.siluDimsBuf } },
+          { binding: 1, resource: { buffer: gate } },
+          { binding: 2, resource: { buffer: up } },
+          { binding: 3, resource: { buffer: act } },
+        ],
+      });
+      const sp = encoder.beginComputePass();
+      sp.setPipeline(this.siluPipeline);
+      sp.setBindGroup(0, siluBind);
+      sp.dispatchWorkgroups(Math.ceil(n / 256), 1, 1);
+      sp.end();
+      dispatchMatmul(tensors[2], act, down);
+      encoder.copyBufferToBuffer(down, 0, this.readBuf, 0, outBytes);
+      this.device.queue.submit([encoder.finish()]);
+      await this.readBuf.mapAsync(GPU_MAP_READ, 0, outBytes);
+      const view = new Float32Array(this.readBuf.getMappedRange(0, outBytes)).slice();
+      this.readBuf.unmap();
+      this.f32At(outPtr, outBytes / 4).set(view);
+      this.matmuls += 1;
+      return true;
+    } catch {
+      // A validation error in the chain must not disable the individual
+      // matmuls: the caller already has a per-call wasm fallback.
+      return false;
+    }
+  };
 
   /**
    * Several projections of one activation matrix in a single submit and one
