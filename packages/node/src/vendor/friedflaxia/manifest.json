@@ -1,6 +1,6 @@
 {
   "sourceRepository": "https://github.com/TeamFlaxia/friedflaxia",
-  "sourceCommit": "10de2bb8d85715114d156ee896fa90883c61042b",
+  "sourceCommit": "f6906b5f7f188cef7488b6372fdc707548101f19",
   "wasmBindgenVersion": "0.2.130",
   "wasmSimd128": true,
   "wasmScalarFallback": true,
@@ -8,8 +8,8 @@
   "files": {
     "friedflaxia_wasm.js": "975ad65cf135a7c8d91a1a0d02f7065eb67cebfed4b25dda89981ff8897aed9a",
     "friedflaxia_wasm.d.ts": "722d279943ee31b22e0fbfc2e24a9f21697e07baf600e1616b29b5c52691fbae",
-    "friedflaxia_wasm_bg.wasm": "0b812803c49d2b94b51ab37bb22dc736aefb0b177601492c68a4e22ca08504af",
-    "friedflaxia_wasm_bg.scalar.wasm": "c7fa8f77d6ff13ac70828a8256f168b36fc0ae38c4d1a09c04587e8f96c24017",
+    "friedflaxia_wasm_bg.wasm": "5af78095a1227ffe4223612d6252204b6fae7f01860fe034b1d4d5baa53e6ff9",
+    "friedflaxia_wasm_bg.scalar.wasm": "ab31eb0eb292a986e8975f97f9432c8358114133f9b5f572188b89e8f4335832",
     "friedflaxia_wasm_bg.wasm.d.ts": "8454ccdd26ef709d38bb4f58c3cd98a02c6790974a58426b40da93ed54adc65f",
     "model-manifest.json": "054450262a6aafa9baed5f4f47e19fca42e50f01911267728164120f79501c4f"
   }
