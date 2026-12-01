@@ -1,6 +1,6 @@
 {
   "sourceRepository": "https://github.com/TeamFlaxia/friedflaxia",
-  "sourceCommit": "9e497a086d8d5aeda18147e3e50332be5f582051",
+  "sourceCommit": "958ca66818e7bd06bc63784eb0ec4ba6c7f46f9f",
   "wasmBindgenVersion": "0.2.130",
   "wasmSimd128": true,
   "wasmScalarFallback": true,
