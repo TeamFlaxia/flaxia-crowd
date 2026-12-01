@@ -391,6 +391,10 @@ async function denoiseChunk(
     }));
     rows.sort((a, b) => b.probability - a.probability || a.position - b.position);
     pending = rows;
+    // Qwen3.5 is a diffusion model: commit every position whose top-1
+    // confidence clears the threshold in this forward. The legacy Qwen3 path
+    // keeps the conservative one-token/stability protocol.
+    const parallelDecode = model.architecture() === 'qwen3.5-dllm';
 
     // The previous forward already predicted these same positions. If its
     // top-1 tokens are identical, two consecutive forwards agree and the
@@ -406,17 +410,26 @@ async function denoiseChunk(
       break;
     }
 
-    // Normal step: exactly one token, the most confident remaining position.
-    const chosen = rows[0];
-    commit(chosen);
+    // Normal step: Qwen3.5 commits every position >= 0.5 confidence; the
+    // legacy path commits exactly one token, the most confident position.
+    const chosen = parallelDecode
+      ? rows.filter((row) => row.probability >= 0.5)
+      : [];
+    if (parallelDecode && chosen.length === 0) chosen.push(rows[0]);
+    if (!parallelDecode) chosen.push(rows[0]);
+    for (const row of chosen) {
+      commit(row);
+      if (eos) break;
+    }
     if (eos) {
       remaining = [];
       pending = [];
       stable = true;
       break;
     }
-    remaining = remaining.filter((position) => position !== chosen.position);
-    pending = rows.filter((row) => row.position !== chosen.position);
+    const committedPositions = new Set(chosen.map((row) => row.position));
+    remaining = remaining.filter((position) => !committedPositions.has(position));
+    pending = rows.filter((row) => !committedPositions.has(row.position));
     previousSignature = stabilitySignature(pending);
     if (remaining.length === 0) {
       stable = true;

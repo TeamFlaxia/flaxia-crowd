@@ -81,6 +81,7 @@ function fakeModel(
     },
   );
   return {
+    architecture: vi.fn(() => 'qwen3-dllm'),
     encode: vi.fn((text: string) => Uint32Array.from(Array.from(text, (c) => c.codePointAt(0) ?? 0))),
     decode: vi.fn((ids: Uint32Array | number[]) =>
       Array.from(ids as number[])
@@ -593,6 +594,7 @@ describe('theia generate block cap and EOS padding', () => {
       },
     );
     return {
+      architecture: vi.fn(() => 'qwen3-dllm'),
       encode: vi.fn((text: string) => Uint32Array.from(Array.from(text, (c) => c.codePointAt(0) ?? 0))),
       decode: vi.fn((ids: Uint32Array | number[]) =>
         Array.from(ids as number[])

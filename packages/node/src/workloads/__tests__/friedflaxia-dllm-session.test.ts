@@ -34,6 +34,7 @@ const SPECIALS: Record<string, number> = {
 
 function fakeModel(): DllmModel {
   return {
+    architecture: vi.fn(() => 'qwen3.5-dllm'),
     encode: vi.fn((text: string) => Uint32Array.from(Array.from(text, (c) => c.codePointAt(0) ?? 0))),
     decode: vi.fn((ids: Uint32Array | number[]) =>
       Array.from(ids as number[]).map((id) => String.fromCodePoint(id)).join(''),

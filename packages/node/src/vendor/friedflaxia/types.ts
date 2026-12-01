@@ -101,7 +101,14 @@ export type DllmSessionHandle = Pick<DllmSession, 'prefixLen' | 'clear' | 'free'
 
 export type DllmModel = Pick<
   Model,
-  'encode' | 'decode' | 'token_id' | 'eos_token_id' | 'free' | 'loraRank' | 'loraExpert'
+  | 'architecture'
+  | 'encode'
+  | 'decode'
+  | 'token_id'
+  | 'eos_token_id'
+  | 'free'
+  | 'loraRank'
+  | 'loraExpert'
 > & {
   /** The wasm binding returns a plain object, so its d.ts type is `any`. */
   denoise_topk(
