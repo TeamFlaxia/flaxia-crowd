@@ -14,7 +14,7 @@ defines the protocol contract **and** the node executor that serves it.
 | `ROUTABLE_WORKLOADS` | yes (base-model executor) |
 | Worker submit validator | `isTheiaInferencePayload` |
 | Node executor | `packages/node/src/workloads/theia.ts` + `friedflaxia/theia.ts` |
-| Pinned base dLLM | `qwen3-0.6b-diffusion-bd3lm` (Q4_0, 342 MB) |
+| Pinned base dLLM | `qwen3.5-0.8b-diffusion` (Q8_0, 814 MB; zero-shot) |
 | LoRA adapters | pinned via `THEIA_LORA_ADAPTERS`; unpinned `expert` → `PermanentTaskError` |
 | Theia consumer | `TeamFlaxia/theia` `CrowdInference` (submit → poll/subscribe) / `EnsembleInference` (`THEIA_ENSEMBLE=1`) |
 
@@ -91,7 +91,7 @@ open span tokens with `<|mask|>`, and runs low-confidence remasking with
 - At most `MAX_THEIA_RESULT_DELTAS` (64) deltas are returned per task. A
   replacement is capped at `MAX_THEIA_DELTA_TEXT_CHARS` (512) characters; a
   longer open span must be split by the host.
-  `result.model` is the pinned cache id (`qwen3-0.6b-diffusion-bd3lm`), not the
+  `result.model` is the pinned cache id (`qwen3.5-0.8b-diffusion`), not the
   requested alias.
 
 ### Stabilization rule (32-token blocks)
@@ -124,8 +124,8 @@ happens only when the global budget is actually exhausted. Either way, a mask
 token never leaks into an answer or a delta, and the following forwards use the
 next 32-token block; a block never reopens after it is left.
 
-The pinned model is `qwen3-0.6b-diffusion-bd3lm` (Q4_0, SHA-256 pinned in the
-FriedFlaxia manifest). Nodes report it in `modelCache`, so the coordinator's
+The pinned model is `qwen3.5-0.8b-diffusion` (Q8_0, SHA-256 pinned in the
+FriedFlaxia manifest; 18 GatedDeltaNet + 6 full-attention layers). Nodes report it in `modelCache`, so the coordinator's
 `resolveWarmModelId` can favor a warm node. There is no block/KV cache yet: one
 step is a full forward over the block, which is why the default step budget is
 small and the host timeout is 30 minutes. The coordinator therefore gives
@@ -241,7 +241,7 @@ and the node has a matching `THEIA_LORA_ADAPTERS` pin.
 ```jsonc
 // GET /crowd/tasks/:id -> result (one expert's proposal)
 {
-  "model": "qwen3-0.6b-diffusion-bd3lm",
+  "model": "qwen3.5-0.8b-diffusion",
   "phase": "denoise",
   "expert": "code",
   "round": 2,
@@ -324,8 +324,9 @@ token/byte budget is paused; a slow consumer is closed with 1013. Polling
 
 ## LoRA experts (v1)
 
-Heterogeneous tokenizers are deferred. v1 uses one base model (QwenDLM-4B, with
-Qwen3-0.6B-bd3lm for algorithm validation) plus LoRA adapters for `code`,
+Heterogeneous tokenizers are deferred. v1 uses one base model
+(Qwen3.5-0.8B-diffusion; Qwen3-0.6B-bd3lm is kept only for legacy validation)
+plus LoRA adapters for `code`,
 `math`, and `chat`. The tokenizer and vocabulary are shared by construction, so
 deltas and confidences are directly comparable.
 

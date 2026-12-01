@@ -532,7 +532,7 @@ export async function runTheiaInference(
 
   const prompt = buildChatTokens(model, payload.messages);
   const maskId = requireToken(model, '<|mask|>');
-  const eosId = model.eos_token_id?.();
+  const eosId = model.token_id('<|im_end|>') ?? model.eos_token_id?.();
   // `steps` is a per-block forward cap. Two forwards are needed to observe a
   // stable top-1 pair, so clamp up to the stability window and down to the
   // longest possible block.

@@ -1765,7 +1765,7 @@ describe('warm model identity', () => {
     expect(resolveWarmModelId('embed-gemma', undefined)).toBe('google/embeddinggemma-2');
     // The payload model is a public alias, not the pinned manifest id.
     expect(resolveWarmModelId('theia-inference', 'qwen-dlm-4b')).toBe(
-      'qwen3-0.6b-diffusion-bd3lm',
+      THEIA_DLLM_MODEL_ID,
     );
   });
 

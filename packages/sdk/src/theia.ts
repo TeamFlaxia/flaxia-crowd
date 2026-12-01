@@ -37,7 +37,7 @@ export const MAX_THEIA_DELTA_TOKEN_PROBS = 512;
  * (with the adapter id in T5) so the coordinator can place a task on a warm
  * node; keep it in sync with FriedFlaxia's `model-manifest.json`.
  */
-export const THEIA_DLLM_MODEL_ID = 'qwen3-0.6b-diffusion-bd3lm';
+export const THEIA_DLLM_MODEL_ID = 'qwen3.5-0.8b-diffusion';
 /** Bound the deltas a node may return in one denoise result. */
 export const MAX_THEIA_RESULT_DELTAS = 64;
 /** Bound the conversation handed to one task. */
