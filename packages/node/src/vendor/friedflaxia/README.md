@@ -4,7 +4,7 @@ Generated from the `friedflaxia-wasm` crate. Do not edit the generated files;
 run `node scripts/sync-friedflaxia.mjs` from the flaxia-crowd root instead.
 
 - Source: https://github.com/TeamFlaxia/friedflaxia
-- Commit: df4b05daf2651cbd52fca49107451fe3866397d4
+- Commit: 2a7796e610e14166ed6216710877657522b312dc
 - wasm-bindgen: 0.2.130
 - Target: `web` (`./scripts/build-wasm.sh web <out>`)
 - wasm features: `simd128` + baseline fallback (`friedflaxia_wasm_bg.scalar.wasm`)

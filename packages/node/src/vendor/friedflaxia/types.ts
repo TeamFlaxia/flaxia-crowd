@@ -100,7 +100,7 @@ export type DllmSessionHandle = Pick<DllmSession, 'prefixLen' | 'clear' | 'free'
     blockStart: number,
     blockEnd: number,
     topK: number,
-  ): DllmTopKOutput;
+  ): Promise<DllmTopKOutput>;
 };
 
 export type DllmModel = Pick<
@@ -114,12 +114,15 @@ export type DllmModel = Pick<
   | 'loraRank'
   | 'loraExpert'
 > & {
-  /** The wasm binding returns a plain object, so its d.ts type is `any`. */
+  /**
+   * The forward pass is async so a WebGPU backend can be awaited between
+   * layers; the wasm binding returns a promise of a plain object.
+   */
   denoise_topk(
     tokens: Uint32Array | number[],
     positions: Uint32Array | number[],
     blockStart: number,
     blockEnd: number,
     topK: number,
-  ): DllmTopKOutput;
+  ): Promise<DllmTopKOutput>;
 };

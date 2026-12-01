@@ -119,6 +119,44 @@ const expertLoads = new Map<string, Promise<DllmModel>>();
 let generation = 0;
 let expertGeneration = 0;
 
+let webgpuProbe: Promise<void> | null = null;
+
+/**
+ * Opt into the WebGPU matmul backend when the host exposes one.
+ *
+ * The engine keeps its wasm SIMD kernels and falls back per call, so a probe
+ * failure only costs a log line. Node workers have no `navigator.gpu` and skip
+ * this entirely.
+ */
+async function enableWebGpu(): Promise<void> {
+  if (webgpuProbe) return webgpuProbe;
+  const nav = (globalThis as { navigator?: { gpu?: unknown } }).navigator;
+  if (!nav?.gpu) {
+    webgpuProbe = Promise.resolve();
+    return webgpuProbe;
+  }
+  webgpuProbe = (async () => {
+    try {
+      const [backendModule, wasm] = await Promise.all([
+        import('../../webgpu/q8-matmul'),
+        import('../../vendor/friedflaxia/friedflaxia_wasm.js'),
+      ]);
+      const exports = wasm as unknown as {
+        wasmMemory?: () => WebAssembly.Memory;
+        setGpuBackend?: (backend: unknown) => void;
+      };
+      if (!exports.wasmMemory || !exports.setGpuBackend) return;
+      const backend = await backendModule.Q8WebGpuBackend.create(exports.wasmMemory());
+      if (!backend) return;
+      exports.setGpuBackend(backend);
+      console.log('[flaxia-node:worker] webgpu matmul backend enabled');
+    } catch (error) {
+      console.log(`[flaxia-node:worker] webgpu unavailable: ${String(error)}`);
+    }
+  })();
+  return webgpuProbe;
+}
+
 async function loadBase(): Promise<{ loaded: DllmModel; bytes: Uint8Array }> {
   if (model && baseBytes) return { loaded: model, bytes: baseBytes };
   if (modelLoad) {
@@ -137,6 +175,7 @@ async function loadBase(): Promise<{ loaded: DllmModel; bytes: Uint8Array }> {
     const constructStartedAt = performance.now();
     const { Model } = await import('../../vendor/friedflaxia/friedflaxia_wasm.js');
     const loaded = new Model(bytes) as DllmModel;
+    void enableWebGpu();
     const constructMs = performance.now() - constructStartedAt;
     console.log(
       `[flaxia-node:worker] model load modelId=${FRIEDFLAXIA_DLLM.modelId} bytes=${bytes.byteLength} ` +

@@ -40,7 +40,7 @@ export class DllmSession {
      * Returns the same object shape as `Model.denoise_topk`, including the
      * `timing` diagnostics used by the host latency log.
      */
-    denoiseTopK(model: Model, tokens: Uint32Array | number[], positions: Uint32Array | number[], block_start: number, block_end: number, top_k: number): any;
+    denoiseTopK(model: Model, tokens: Uint32Array | number[], positions: Uint32Array | number[], block_start: number, block_end: number, top_k: number): Promise<any>;
     constructor();
     /**
      * Number of committed causal prefix positions (0 before the first step).
@@ -62,7 +62,7 @@ export class Model {
      * Float32Array, vocabSize: number }`. `logits` is row-major
      * `[positions.len()][vocabSize]`.
      */
-    denoise_step(tokens: Uint32Array | number[], positions: Uint32Array | number[], block_start: number, block_end: number): any;
+    denoise_step(tokens: Uint32Array | number[], positions: Uint32Array | number[], block_start: number, block_end: number): Promise<any>;
     /**
      * Top-k candidates for the requested positions of one denoise step.
      *
@@ -70,7 +70,7 @@ export class Model {
      * topK }`. `tokenIds`/`probabilities` are row-major
      * `[positions.len()][topK]`.
      */
-    denoise_topk(tokens: Uint32Array | number[], positions: Uint32Array | number[], block_start: number, block_end: number, top_k: number): any;
+    denoise_topk(tokens: Uint32Array | number[], positions: Uint32Array | number[], block_start: number, block_end: number, top_k: number): Promise<any>;
     detect(input: Float32Array | number[], top_k: number, iou_threshold: number, score_threshold: number): Float32Array;
     embed(token_ids: Uint32Array | number[]): Float32Array;
     embed_text(text: string): Float32Array;
@@ -113,10 +113,24 @@ export class MultimodalModel {
 }
 
 /**
+ * Install or clear the WebGPU matmul backend (see `core::gpu`).
+ *
+ * The object must expose `matmul(key, wPtr, wBytes, rows, cols, actPtr,
+ * tokens, outPtr) -> Promise<boolean>`. Passing `undefined` returns the
+ * engine to the wasm SIMD kernels.
+ */
+export function setGpuBackend(backend?: object | null): void;
+
+/**
  * Fall back to the scalar kernels when a device shows a parity regression.
  * The vendored wasm is built with SIMD enabled by default.
  */
 export function set_simd_enabled(enabled: boolean): void;
+
+/**
+ * The module's `WebAssembly.Memory`, so the host can build zero-copy views.
+ */
+export function wasmMemory(): object;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -135,15 +149,15 @@ export interface InitOutput {
     readonly d1multimodalmodel_new: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly d1multimodalmodel_token_id: (a: number, b: number, c: number) => number;
     readonly dllmsession_clear: (a: number) => void;
-    readonly dllmsession_denoiseTopK: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
+    readonly dllmsession_denoiseTopK: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
     readonly dllmsession_new: () => number;
     readonly dllmsession_prefixLen: (a: number) => number;
     readonly model_architecture: (a: number) => [number, number];
     readonly model_bos_token_id: (a: number) => number;
     readonly model_decision: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly model_decode: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly model_denoise_step: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
-    readonly model_denoise_topk: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+    readonly model_denoise_step: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly model_denoise_topk: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
     readonly model_detect: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly model_embed: (a: number, b: number, c: number) => [number, number, number, number];
     readonly model_embed_text: (a: number, b: number, c: number) => [number, number, number, number];
@@ -167,7 +181,9 @@ export interface InitOutput {
     readonly multimodalmodel_encode_image: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly multimodalmodel_eos_token_id: (a: number) => number;
     readonly multimodalmodel_new: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly setGpuBackend: (a: number) => void;
     readonly set_simd_enabled: (a: number) => void;
+    readonly wasmMemory: () => any;
     readonly wasm_bindgen_fa09911287fee351___convert__closures_____invoke___js_sys_43b9a29608c8255b___Function_fn_wasm_bindgen_fa09911287fee351___JsValue_____wasm_bindgen_fa09911287fee351___sys__Undefined___js_sys_43b9a29608c8255b___Function_fn_wasm_bindgen_fa09911287fee351___JsValue_____wasm_bindgen_fa09911287fee351___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_fa09911287fee351___convert__closures_____invoke___wasm_bindgen_fa09911287fee351___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_fa09911287fee351___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;

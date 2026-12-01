@@ -361,9 +361,9 @@ async function denoiseChunk(
     // Never start another forward once the coordinator asked us to stop.
     throwIfCancelled(params.isCancelled);
     const denoiseStarted = performance.now();
-    const out = params.session
+    const out = await (params.session
       ? params.session.denoiseTopK(model, tokens, remaining, start, blockEnd, THEIA_TOPK)
-      : model.denoise_topk(tokens, remaining, start, blockEnd, THEIA_TOPK);
+      : model.denoise_topk(tokens, remaining, start, blockEnd, THEIA_TOPK));
     // One line per denoise for the <5s acceptance gate. Only numeric stage
     // timings, position count and topK are logged: no URLs, keys or token ids.
     const timing: Partial<DllmTiming> = out.timing ?? {};

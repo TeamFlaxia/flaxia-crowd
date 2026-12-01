@@ -70,7 +70,7 @@ function fakeSession(): DllmSessionHandle {
     timing: { forwardMs: 12.4, logitsMs: 5.6, topkMs: 0.8, totalMs: 18.8 },
   });
   return {
-    denoiseTopK: vi.fn((_model, tokens, positions, _start, _end, topK) =>
+    denoiseTopK: vi.fn(async (_model, tokens, positions, _start, _end, topK) =>
       output(positions, topK),
     ),
     prefixLen: vi.fn(() => 0),

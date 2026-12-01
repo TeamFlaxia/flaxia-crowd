@@ -190,7 +190,7 @@ export class DllmSession {
      * @param {number} block_start
      * @param {number} block_end
      * @param {number} top_k
-     * @returns {any}
+     * @returns {Promise<any>}
      */
     denoiseTopK(model, tokens, positions, block_start, block_end, top_k) {
         _assertClass(model, Model);
@@ -209,10 +209,7 @@ export class DllmSession {
             throw e;
         }
         const ret = wasm.dllmsession_denoiseTopK(this.__wbg_ptr, model.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4, val5);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
+        return ret;
     }
     constructor() {
         const ret = wasm.dllmsession_new();
@@ -331,7 +328,7 @@ export class Model {
      * @param {Uint32Array | number[]} positions
      * @param {number} block_start
      * @param {number} block_end
-     * @returns {any}
+     * @returns {Promise<any>}
      */
     denoise_step(tokens, positions, block_start, block_end) {
         const val3 = +block_start;
@@ -348,10 +345,7 @@ export class Model {
             throw e;
         }
         const ret = wasm.model_denoise_step(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
+        return ret;
     }
     /**
      * Top-k candidates for the requested positions of one denoise step.
@@ -364,7 +358,7 @@ export class Model {
      * @param {number} block_start
      * @param {number} block_end
      * @param {number} top_k
-     * @returns {any}
+     * @returns {Promise<any>}
      */
     denoise_topk(tokens, positions, block_start, block_end, top_k) {
         const val3 = +block_start;
@@ -382,10 +376,7 @@ export class Model {
             throw e;
         }
         const ret = wasm.model_denoise_topk(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4, val5);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
+        return ret;
     }
     /**
      * @param {Float32Array | number[]} input
@@ -747,6 +738,18 @@ export class MultimodalModel {
 if (Symbol.dispose) MultimodalModel.prototype[Symbol.dispose] = MultimodalModel.prototype.free;
 
 /**
+ * Install or clear the WebGPU matmul backend (see `core::gpu`).
+ *
+ * The object must expose `matmul(key, wPtr, wBytes, rows, cols, actPtr,
+ * tokens, outPtr) -> Promise<boolean>`. Passing `undefined` returns the
+ * engine to the wasm SIMD kernels.
+ * @param {object | null} [backend]
+ */
+export function setGpuBackend(backend) {
+    wasm.setGpuBackend(isLikeNone(backend) ? 0 : addToExternrefTable0(backend));
+}
+
+/**
  * Fall back to the scalar kernels when a device shows a parity regression.
  * The vendored wasm is built with SIMD enabled by default.
  * @param {boolean} enabled
@@ -754,12 +757,26 @@ if (Symbol.dispose) MultimodalModel.prototype[Symbol.dispose] = MultimodalModel.
 export function set_simd_enabled(enabled) {
     wasm.set_simd_enabled(enabled);
 }
+
+/**
+ * The module's `WebAssembly.Memory`, so the host can build zero-copy views.
+ * @returns {object}
+ */
+export function wasmMemory() {
+    const ret = wasm.wasmMemory();
+    return ret;
+}
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
         __wbg_Error_208446807d0d1e30: function(arg0, arg1) {
             const ret = Error(getStringFromWasm0(arg0, arg1));
             return ret;
+        },
+        __wbg___wbindgen_boolean_get_4f1baf9a00be3c74: function(arg0) {
+            const v = arg0;
+            const ret = typeof(v) === 'boolean' ? v : undefined;
+            return isLikeNone(ret) ? 0xFFFFFF : ret ? 1 : 0;
         },
         __wbg___wbindgen_debug_string_f249a2a76caa9a55: function(arg0, arg1) {
             const ret = debugString(arg1);
@@ -776,16 +793,42 @@ function __wbg_get_imports() {
             const ret = arg0 === undefined;
             return ret;
         },
+        __wbg___wbindgen_memory_17a1178bc3328ea3: function() {
+            const ret = wasm.memory;
+            return ret;
+        },
         __wbg___wbindgen_throw_4c88d8bf264fd984: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
         __wbg__wbg_cb_unref_09736879a3f67559: function(arg0) {
             arg0._wbg_cb_unref();
         },
+        __wbg_apply_bfe2b07b146427e2: function() { return handleError(function (arg0, arg1, arg2) {
+            const ret = arg0.apply(arg1, arg2);
+            return ret;
+        }, arguments); },
         __wbg_call_a410eb4b59ed5965: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = arg0.call(arg1, arg2);
             return ret;
         }, arguments); },
+        __wbg_get_2080c49015e35254: function() { return handleError(function (arg0, arg1) {
+            const ret = Reflect.get(arg0, arg1);
+            return ret;
+        }, arguments); },
+        __wbg_instanceof_Promise_59148c6049d0e3a0: function(arg0) {
+            let result;
+            try {
+                result = arg0 instanceof Promise;
+            } catch (_) {
+                result = false;
+            }
+            const ret = result;
+            return ret;
+        },
+        __wbg_new_37eb45aaf5eeb820: function() {
+            const ret = new Array();
+            return ret;
+        },
         __wbg_new_cd4348290afae586: function() {
             const ret = new Object();
             return ret;
@@ -818,6 +861,10 @@ function __wbg_get_imports() {
         },
         __wbg_now_463ac581d2fc7ea3: function() {
             const ret = Date.now();
+            return ret;
+        },
+        __wbg_push_c9f4893fc209f768: function(arg0, arg1) {
+            const ret = arg0.push(arg1);
             return ret;
         },
         __wbg_queueMicrotask_1e8503a8a690f0a3: function(arg0) {
@@ -860,7 +907,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 89, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 896, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_fa09911287fee351___convert__closures_____invoke___wasm_bindgen_fa09911287fee351___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_fa09911287fee351___JsError___true_);
             return ret;
         },
