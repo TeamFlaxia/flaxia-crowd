@@ -210,6 +210,8 @@ export class Q8WebGpuBackend {
   private uploadedBytes = 0;
   private disabled = false;
   private matmuls = 0;
+  private resident = new Map<number, { buffer: any; cap: number }>();
+  private nextHandle = 1;
   private chunkBytes: number;
   private pipeline: any;
   private layout: any;
@@ -609,4 +611,115 @@ export class Q8WebGpuBackend {
       return false;
     }
   };
+
+  // ---------- T1: GPU-resident activations (no per-layer readback) ----------
+
+  /** Create a GPU buffer handle of at least `bytes`; returns an id. */
+  handleNew(bytes: number): number {
+    const id = this.nextHandle++;
+    const buffer = this.device.createBuffer({
+      size: Math.max(16, bytes),
+      usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_DST | GPU_BUFFER_USAGE.COPY_SRC,
+    });
+    this.resident.set(id, { buffer, cap: bytes });
+    return id;
+  }
+
+  handleRelease(id: number): void {
+    const h = this.resident.get(id);
+    h?.buffer.destroy();
+    this.resident.delete(id);
+  }
+
+  /** Copy wasm memory into a GPU-resident handle (no wait). */
+  uploadHandle(srcPtr: number, bytes: number, id: number): boolean {
+    const h = this.resident.get(id);
+    if (!h) return false;
+    try {
+      this.device.queue.writeBuffer(h.buffer, 0, this.bytesAt(srcPtr, bytes));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * `matmul` that writes into a GPU-resident handle instead of reading back.
+   * No wait; the caller chains further dispatches and calls `readHandle` once.
+   */
+  matmulInto(
+    key: string,
+    wPtr: number,
+    wBytes: number,
+    rows: number,
+    cols: number,
+    srcId: number,
+    tokens: number,
+    dstId: number,
+    totalRows?: number,
+    rowBase?: number,
+    dstOffsetBytes?: number,
+  ): boolean {
+    if (this.disabled || cols % 32 !== 0) return false;
+    const src = this.resident.get(srcId);
+    const dst = this.resident.get(dstId);
+    if (!src || !dst) return false;
+    try {
+      const tensor = this.ensureTensor(key, wPtr, wBytes, rows, cols);
+      if (!tensor) return false;
+      const total = totalRows ?? rows;
+      const base = rowBase ?? 0;
+      const encoder = this.device.createCommandEncoder();
+      for (const chunk of tensor.chunks) {
+        if (chunk.dims[2] !== tokens) {
+          chunk.dims[2] = tokens;
+          this.device.queue.writeBuffer(chunk.dimsBuf, 0, chunk.dims);
+          chunk.bind = null;
+        }
+        chunk.dims[3] = base + chunk.base;
+        chunk.dims[4] = total;
+        this.device.queue.writeBuffer(chunk.dimsBuf, 0, chunk.dims);
+        chunk.bind = null;
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(this.pipeline);
+        const bind = this.device.createBindGroup({
+          layout: this.layout,
+          entries: [
+            { binding: 0, resource: { buffer: chunk.dimsBuf } },
+            { binding: 1, resource: { buffer: chunk.wq } },
+            { binding: 2, resource: { buffer: chunk.ws } },
+            { binding: 3, resource: { buffer: src.buffer } },
+            { binding: 4, resource: { buffer: dst.buffer } },
+          ],
+        });
+        pass.setBindGroup(0, bind);
+        pass.dispatchWorkgroups(Math.ceil(chunk.n / 32), Math.ceil(tokens / 32), 1);
+        pass.end();
+      }
+      // note: output writes are offset via `dims.row_base`; callers bind dstOffsetBytes
+      this.device.queue.submit([encoder.finish()]);
+      return true;
+    } catch {
+      this.disabled = true;
+      return false;
+    }
+  }
+
+  /** Read a GPU-resident handle back into wasm memory (one wait). */
+  async readHandle(id: number, bytes: number, dstPtr: number, offsetBytes = 0): Promise<boolean> {
+    const h = this.resident.get(id);
+    if (!h) return false;
+    try {
+      const enc = this.device.createCommandEncoder();
+      enc.copyBufferToBuffer(h.buffer, offsetBytes, this.readBuf, 0, bytes);
+      this.device.queue.submit([enc.finish()]);
+      await this.readBuf.mapAsync(GPU_MAP_READ, 0, bytes);
+      const view = new Float32Array(this.readBuf.getMappedRange(0, bytes)).slice();
+      this.readBuf.unmap();
+      this.f32At(dstPtr, bytes / 4).set(view);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 }
