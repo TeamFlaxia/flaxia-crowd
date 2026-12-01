@@ -285,6 +285,90 @@ export class Q8WebGpuBackend {
   }
 
   /**
+   * Several projections of one activation matrix in a single submit and one
+   * readback. `items` is `[[key, wPtr, wBytes, rows, cols, outPtr], ...]`.
+   * Returns false when the group cannot run, so the caller falls back per
+   * tensor.
+   */
+  matmulGroup = async (
+    items: Array<[string, number, number, number, number, number]>,
+    actPtr: number,
+    _actLen: number,
+    tokens: number,
+  ): Promise<boolean> => {
+    if (this.disabled || items.length === 0) return false;
+    const cols = items[0][4];
+    if (tokens * cols * 4 > SCRATCH_BYTES) return false;
+    try {
+      let total = 0;
+      const plan: Array<{ tensor: any; outPtr: number; rows: number; bytes: number; offset: number }> = [];
+      for (const [key, wPtr, wBytes, rows, c, outPtr] of items) {
+        if (c !== cols) return false;
+        const tensor = this.ensureTensor(key, wPtr, wBytes, rows, c);
+        if (!tensor) return false;
+        const bytes = tokens * rows * 4;
+        const entry = tensor as unknown as { outBuf?: any; outCap?: number };
+        if (!entry.outBuf || (entry.outCap ?? 0) < bytes) {
+          entry.outBuf = this.device.createBuffer({
+            size: bytes,
+            usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_SRC,
+          });
+          entry.outCap = bytes;
+          for (const chunk of tensor.chunks) chunk.bind = null;
+        }
+        plan.push({ tensor, outPtr, rows, bytes, offset: total });
+        total += bytes;
+      }
+      if (total > SCRATCH_BYTES) return false;
+      this.device.queue.writeBuffer(this.actBuf, 0, this.f32At(actPtr, tokens * cols));
+      const encoder = this.device.createCommandEncoder();
+      for (const item of plan) {
+        for (const chunk of item.tensor.chunks) {
+          if (chunk.dims[2] !== tokens) {
+            chunk.dims[2] = tokens;
+            this.device.queue.writeBuffer(chunk.dimsBuf, 0, chunk.dims);
+            chunk.bind = null;
+          }
+          if (!chunk.bind) {
+            chunk.generation = this.generation;
+            chunk.bind = this.device.createBindGroup({
+              layout: this.layout,
+              entries: [
+                { binding: 0, resource: { buffer: chunk.dimsBuf } },
+                { binding: 1, resource: { buffer: chunk.wq } },
+                { binding: 2, resource: { buffer: chunk.ws } },
+                { binding: 3, resource: { buffer: this.actBuf } },
+                { binding: 4, resource: { buffer: (item.tensor as any).outBuf } },
+              ],
+            });
+          }
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(this.pipeline);
+          pass.setBindGroup(0, chunk.bind);
+          pass.dispatchWorkgroups(Math.ceil(chunk.n / 32), Math.ceil(tokens / 32), 1);
+          pass.end();
+        }
+      }
+      for (const item of plan) {
+        encoder.copyBufferToBuffer((item.tensor as any).outBuf, 0, this.readBuf, item.offset, item.bytes);
+      }
+      this.device.queue.submit([encoder.finish()]);
+      await this.readBuf.mapAsync(GPU_MAP_READ, 0, total);
+      const mapped = new Uint8Array(this.readBuf.getMappedRange(0, total));
+      for (const item of plan) {
+        const src = new Float32Array(mapped.buffer, mapped.byteOffset + item.offset, tokens * item.rows);
+        this.f32At(item.outPtr, tokens * item.rows).set(src);
+      }
+      this.readBuf.unmap();
+      this.matmuls += 1;
+      return true;
+    } catch {
+      this.disabled = true;
+      return false;
+    }
+  };
+
+  /**
    * Called from the Rust forward pass. Resolves to true when the GPU produced
    * the result, false when the caller must use the wasm kernel.
    */
