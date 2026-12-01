@@ -63,6 +63,10 @@ export interface DllmTiming {
   forwardMs: number;
   logitsMs: number;
   topkMs: number;
+  embeddingMs?: number;
+  linearMs?: number;
+  fullAttentionMs?: number;
+  ffnMs?: number;
   totalMs: number;
 }
 
