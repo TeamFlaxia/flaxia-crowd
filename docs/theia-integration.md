@@ -127,8 +127,11 @@ next 32-token block; a block never reopens after it is left.
 The pinned model is `qwen3.5-0.8b-diffusion` (Q8_0, SHA-256 pinned in the
 FriedFlaxia manifest; 18 GatedDeltaNet + 6 full-attention layers). Nodes report it in `modelCache`, so the coordinator's
 `resolveWarmModelId` can favor a warm node. The Qwen3.5 GDN conv/recurrent prefix is cached across committed blocks and
-full-attention K/V is reused; the active block is still a full forward, which
-is why the default step budget is small and the host timeout is 30 minutes. The coordinator therefore gives
+full-attention K/V is reused. Qwen3.5 commits every position with top-1
+confidence >= 0.5 per forward (parallel diffusion decode); the legacy
+qwen3-dllm path keeps one token per forward. The active block is still a full
+forward, which is why the default step budget is small and the host timeout is
+30 minutes. The coordinator therefore gives
 `theia-inference` a 30-minute pending cap (other workloads keep five minutes):
 a task waiting for an expert node is only failed permanently after its full
 timeout budget, with `No eligible node picked up theia-inference before its
