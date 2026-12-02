@@ -1215,7 +1215,7 @@ export class Q8WebGpuBackend {
     outPtr: number,
     stateOutPtr: number,
   ): Promise<boolean> {
-    if (heads !== 16 || tokens === 0 || tokens > 256) return false;
+    if (heads !== 16 || tokens === 0 || tokens > 512) return false;
     try {
       if (!this.gdnPipeline) {
         const module = this.device.createShaderModule({ code: GDN_RECURRENCE_WGSL });
