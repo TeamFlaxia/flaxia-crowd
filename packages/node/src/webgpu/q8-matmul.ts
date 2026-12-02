@@ -140,6 +140,381 @@ const GPU_BUFFER_USAGE = {
 } as const;
 const GPU_MAP_READ = 0x0001;
 
+export const GDN_RECURRENCE_WGSL = `// Qwen3.5 GatedDeltaNet recurrence, parallel over value heads and columns.
+// Scope: recurrence + RMSNormGated + silu, after the depthwise conv1d.
+// Inputs are the already-conved q/k/v, raw beta, precomputed g, gate z, the
+// per-head RMSNormGated weight and the initial recurrent state.
+//
+// Fixed head geometry (matches Qwen3.5-0.8B): 16 value heads, kdim=vdim=128.
+// The token count is a runtime uniform, so one dispatch covers a whole window.
+//
+// One workgroup per head, 128 threads, one thread per value column j. Each
+// thread owns S[k][j] for all k, so no barriers are needed for state updates.
+// The RMSNormGated sum across j uses one workgroup reduction per token.
+
+struct Params {
+  tokens: u32,
+  heads: u32,
+  _p0: u32,
+  _p1: u32,
+};
+
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> q_in: array<f32>;
+@group(0) @binding(2) var<storage, read> k_in: array<f32>;
+@group(0) @binding(3) var<storage, read> v_in: array<f32>;
+@group(0) @binding(4) var<storage, read> beta_in: array<f32>;
+@group(0) @binding(5) var<storage, read> g_in: array<f32>;
+@group(0) @binding(6) var<storage, read> z_in: array<f32>;
+@group(0) @binding(7) var<storage, read> out_norm: array<f32>;
+@group(0) @binding(8) var<storage, read> state_in: array<f32>;
+@group(0) @binding(9) var<storage, read_write> state_out: array<f32>;
+@group(0) @binding(10) var<storage, read_write> out_buf: array<f32>;
+
+const K: u32 = 128u;
+const V: u32 = 128u;
+const EPS: f32 = 1e-6;
+const L2_EPS: f32 = 1e-6;
+
+var<workgroup> rms: array<f32, 128>;
+
+fn silu(x: f32) -> f32 { return x / (1.0 + exp(-x)); }
+
+@compute @workgroup_size(128)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_index) j: u32,
+) {
+  let h = wid.x;
+  if (h >= p.heads) { return; }
+  let base = h * K * V;
+  let scale = 1.0 / sqrt(f32(K));
+
+  // Seed this head's scratch state from the committed prefix state.
+  for (var kk = 0u; kk < K; kk = kk + 1u) {
+    state_out[base + kk * V + j] = state_in[base + kk * V + j];
+  }
+
+  var qn: array<f32, 128>;
+  var kn: array<f32, 128>;
+
+  for (var t = 0u; t < p.tokens; t = t + 1u) {
+    let qbase = (t * p.heads + h) * K;
+    let kbase = (t * p.heads + h) * K;
+    let vbase = (t * p.heads + h) * V;
+    let zbase = (t * p.heads + h) * V;
+    let sbase = t * p.heads + h;
+
+    // l2norm_into(q/k): x / max(sqrt(sum x^2), 1e-6).
+    var qs = 0.0;
+    var ks = 0.0;
+    for (var i = 0u; i < K; i = i + 1u) {
+      let qv = q_in[qbase + i];
+      let kv = k_in[kbase + i];
+      qs = qs + qv * qv;
+      ks = ks + kv * kv;
+    }
+    let qnrm = max(sqrt(qs), L2_EPS);
+    let knrm = max(sqrt(ks), L2_EPS);
+    for (var i = 0u; i < K; i = i + 1u) {
+      qn[i] = q_in[qbase + i] / qnrm;
+      kn[i] = k_in[kbase + i] / knrm;
+    }
+
+    let decay = exp(g_in[sbase]);
+    for (var kk = 0u; kk < K; kk = kk + 1u) {
+      state_out[base + kk * V + j] = state_out[base + kk * V + j] * decay;
+    }
+
+    var predicted = 0.0;
+    for (var kk = 0u; kk < K; kk = kk + 1u) {
+      predicted = predicted + state_out[base + kk * V + j] * kn[kk];
+    }
+    let vnew = v_in[vbase + j] - predicted;
+    let beta = 1.0 / (1.0 + exp(-beta_in[sbase]));
+    for (var kk = 0u; kk < K; kk = kk + 1u) {
+      state_out[base + kk * V + j] = state_out[base + kk * V + j] + vnew * (beta * kn[kk]);
+    }
+
+    var readout = 0.0;
+    for (var kk = 0u; kk < K; kk = kk + 1u) {
+      readout = readout + state_out[base + kk * V + j] * qn[kk];
+    }
+    readout = readout * scale;
+
+    rms[j] = readout * readout;
+    workgroupBarrier();
+    for (var stride = V / 2u; stride > 0u; stride = stride >> 1u) {
+      if (j < stride) { rms[j] = rms[j] + rms[j + stride]; }
+      workgroupBarrier();
+    }
+    let inv = 1.0 / sqrt(rms[0] / f32(V) + EPS);
+    let normed = readout * inv * out_norm[j];
+    out_buf[(t * p.heads + h) * V + j] = normed * silu(z_in[zbase + j]);
+    workgroupBarrier();
+  }
+}
+`;
+
+export const Q8_GEMM_WIDE_WGSL = `// Q8_0 dequantizing GEMM, 64 tokens per workgroup (twice the weight reuse of
+// q8gemm2.wgsl). Same Dims layout and output addressing.
+struct Dims {
+  rows: u32,
+  cols: u32,
+  tokens: u32,
+  row_base: u32,
+  total_rows: u32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: Dims;
+@group(0) @binding(1) var<storage, read> wq: array<u32>;
+@group(0) @binding(2) var<storage, read> ws: array<f32>;
+@group(0) @binding(3) var<storage, read> act: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+const BK: u32 = 32u;
+const STRIDE: u32 = BK + 1u;
+
+var<workgroup> aTile: array<f32, 64u * STRIDE>;
+var<workgroup> wTile: array<f32, 32u * STRIDE>;
+
+fn unpack(packed: u32, lane: u32) -> i32 {
+  let byte = (packed >> (lane * 8u)) & 0xffu;
+  return select(i32(byte) - 256, i32(byte), byte < 128u);
+}
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_index) tid: u32,
+) {
+  let row0 = wid.x * 32u;
+  let tok0 = wid.y * 64u;
+  let blocks = dims.cols / 32u;
+  let quads = dims.cols / 4u;
+
+  let token_local = tid % 64u;
+  let row_group = tid / 64u;
+  let token = tok0 + token_local;
+
+  var acc: array<f32, 8>;
+  for (var j = 0u; j < 8u; j = j + 1u) { acc[j] = 0.0; }
+
+  for (var bb = 0u; bb < blocks; bb = bb + 1u) {
+    let k0 = bb * BK;
+    for (var n = 0u; n < 8u; n = n + 1u) {
+      let idx = tid + n * 256u;
+      let t = idx / BK;
+      let k = idx % BK;
+      let gt = tok0 + t;
+      aTile[t * STRIDE + k] = select(0.0, act[gt * dims.cols + k0 + k], gt < dims.tokens);
+    }
+    for (var n = 0u; n < 4u; n = n + 1u) {
+      let idx = tid + n * 256u;
+      let r = idx / BK;
+      let k = idx % BK;
+      let gr = row0 + r;
+      if (gr < dims.rows) {
+        let packed = wq[gr * quads + k0 / 4u + k / 4u];
+        wTile[r * STRIDE + k] = f32(unpack(packed, k % 4u)) * ws[gr * blocks + bb];
+      } else {
+        wTile[r * STRIDE + k] = 0.0;
+      }
+    }
+    workgroupBarrier();
+    for (var k = 0u; k < BK; k = k + 1u) {
+      let a = aTile[token_local * STRIDE + k];
+      for (var j = 0u; j < 8u; j = j + 1u) {
+        acc[j] = acc[j] + a * wTile[(row_group * 8u + j) * STRIDE + k];
+      }
+    }
+    workgroupBarrier();
+  }
+
+  for (var j = 0u; j < 8u; j = j + 1u) {
+    let gr = row0 + row_group * 8u + j;
+    if (gr < dims.rows && token < dims.tokens) {
+      out[token * dims.total_rows + dims.row_base + gr] = acc[j];
+    }
+  }
+}
+`;
+
+export const LOGITS_TOPK_WGSL = `// Per-position top-k + softmax denominator over a GPU-resident logits matrix.
+// Layout mirrors the Q8 GEMM output in q8gemm.wgsl: logits[token * vocab + v].
+// Only k ids/scores plus (max, sum) per token leave the GPU.
+//
+// Tie rule matches friedflaxia-core/src/models/dllm.rs::top_k_indices:
+//   score = finite value else -inf; order by score descending, then index ascending.
+// Non-finite logits are also excluded from the softmax denominator.
+
+struct Params {
+  vocab: u32,
+  tokens: u32,
+  k: u32,
+  _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> logits: array<f32>;
+@group(0) @binding(2) var<storage, read_write> outIds: array<u32>;
+@group(0) @binding(3) var<storage, read_write> outScores: array<f32>;
+@group(0) @binding(4) var<storage, read_write> outStats: array<vec2<f32>>;
+
+const WG: u32 = 128u;      // 128 threads/row; 8 KiB of workgroup top-k slots
+const KMAX: u32 = 8u;      // compile-time cap; p.k <= KMAX
+const NEG_INF_BITS: u32 = 0xff800000u;
+const POS_INF_BITS: u32 = 0x7f800000u;
+const MAX_FINITE_BITS: u32 = 0x7f7fffffu;
+
+var<workgroup> wgTop: array<vec2<u32>, WG * KMAX>; // (ordered score bits, index)
+var<workgroup> wgMax: array<f32, WG>;
+var<workgroup> wgSum: array<f32, WG>;
+
+// Monotonic f32 -> u32, so unsigned compare == float compare for finite values.
+fn f2ord(x: f32) -> u32 {
+  let b = bitcast<u32>(x);
+  return select(b | 0x80000000u, ~b, (b & 0x80000000u) != 0u);
+}
+
+// Inverse of f2ord.
+fn ord2f(q: u32) -> f32 {
+  return bitcast<f32>(select(~q, q & 0x7fffffffu, (q & 0x80000000u) != 0u));
+}
+
+fn is_finite(v: f32) -> bool {
+  return v == v && abs(v) <= bitcast<f32>(MAX_FINITE_BITS);
+}
+
+// True when a should rank ahead of b (higher score, earlier index on ties).
+fn better(a: vec2<u32>, b: vec2<u32>) -> bool {
+  return (a.x > b.x) || (a.x == b.x && a.y < b.y);
+}
+
+// Insert into a sorted-descending private list of KMAX entries.
+fn insert(local: ptr<function, array<vec2<u32>, KMAX>>, count: ptr<function, u32>, e: vec2<u32>) {
+  if (*count < KMAX) {
+    var pos = *count;
+    loop {
+      if (pos == 0u || !better(e, (*local)[pos - 1u])) { break; }
+      (*local)[pos] = (*local)[pos - 1u];
+      pos = pos - 1u;
+    }
+    (*local)[pos] = e;
+    *count = *count + 1u;
+  } else if (better(e, (*local)[KMAX - 1u])) {
+    var pos = KMAX - 1u;
+    loop {
+      if (pos == 0u || !better(e, (*local)[pos - 1u])) { break; }
+      (*local)[pos] = (*local)[pos - 1u];
+      pos = pos - 1u;
+    }
+    (*local)[pos] = e;
+  }
+}
+
+// Merge two sorted lists (b into a), keeping the best KMAX in a.
+fn merge_into(baseA: u32, baseB: u32, tid: u32) {
+  var tmp: array<vec2<u32>, KMAX>;
+  var ia = 0u;
+  var ib = 0u;
+  for (var n = 0u; n < KMAX; n = n + 1u) {
+    let a = wgTop[baseA + ia];
+    let b = wgTop[baseB + ib];
+    if (better(a, b)) {
+      tmp[n] = a;
+      ia = ia + 1u;
+    } else {
+      tmp[n] = b;
+      ib = ib + 1u;
+    }
+  }
+  for (var j = 0u; j < KMAX; j = j + 1u) {
+    wgTop[baseA + j] = tmp[j];
+  }
+}
+
+@compute @workgroup_size(WG)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_index) tid: u32,
+) {
+  // Clamp instead of early-out: every invocation must reach each barrier.
+  let row = min(wid.x, p.tokens - 1u);
+  let vocab = p.vocab;
+  // p._pad is a runtime uniform; the XOR keeps this out of the constant folder
+  // (Dawn rejects a compile-time -inf initializer).
+  let negInf = bitcast<f32>(NEG_INF_BITS ^ (p._pad & 0u));
+
+  var local: array<vec2<u32>, KMAX>;
+  var count = 0u;
+  for (var j = 0u; j < KMAX; j = j + 1u) {
+    local[j] = vec2<u32>(0u, 0xffffffffu); // worst possible entry
+  }
+  var localMax = negInf;
+  var localSum = 0.0;
+
+  // Strided scan: contiguous across the workgroup, one element per thread/step.
+  var i = tid;
+  loop {
+    if (i >= vocab) { break; }
+    let v = logits[row * vocab + i];
+    if (is_finite(v)) {
+      if (v > localMax) {
+        localSum = localSum * exp(localMax - v) + 1.0;
+        localMax = v;
+      } else if (localMax == localMax && localMax > negInf) {
+        localSum = localSum + exp(v - localMax);
+      }
+      // score_from_value: finite value, non-finite -> -inf (ordered bits).
+      insert(&local, &count, vec2<u32>(f2ord(v), i));
+    } else {
+      insert(&local, &count, vec2<u32>(f2ord(negInf), i));
+    }
+    i = i + WG;
+  }
+
+  let base = tid * KMAX;
+  for (var j = 0u; j < KMAX; j = j + 1u) {
+    wgTop[base + j] = local[j];
+  }
+  wgMax[tid] = localMax;
+  wgSum[tid] = localSum;
+  workgroupBarrier();
+
+  // Tree reduction: only the lower half of each stride is active.
+  for (var stride = WG / 2u; stride > 0u; stride = stride >> 1u) {
+    if (tid < stride) {
+      merge_into(tid * KMAX, (tid + stride) * KMAX, tid);
+      let ma = wgMax[tid];
+      let mb = wgMax[tid + stride];
+      let m = max(ma, mb);
+      let sa = wgSum[tid];
+      let sb = wgSum[tid + stride];
+      wgMax[tid] = m;
+      if (m > negInf) {
+        wgSum[tid] = sa * exp(ma - m) + sb * exp(mb - m);
+      } else {
+        wgSum[tid] = 0.0;
+      }
+    }
+    workgroupBarrier();
+  }
+
+  if (tid == 0u) {
+    for (var j = 0u; j < p.k; j = j + 1u) {
+      let e = wgTop[j];
+      outIds[row * KMAX + j] = e.y;
+      outScores[row * KMAX + j] = ord2f(e.x);
+    }
+    outStats[row] = vec2<f32>(wgMax[0], wgSum[0]);
+  }
+}
+`;
+
 const SCRATCH_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CHUNK_BYTES = 48 * 1024 * 1024;
 
@@ -181,7 +556,7 @@ function f16ToF32(bits: number): number {
 }
 
 export class Q8WebGpuBackend {
-  static async create(memory: WebAssembly.Memory, options: { chunkBytes?: number } = {}) {
+  static async create(memory: WebAssembly.Memory, options: { chunkBytes?: number; tokenTile?: 32 | 64 } = {}) {
     const gpu = (globalThis as any).navigator?.gpu;
     if (!gpu) return null;
     try {
@@ -194,9 +569,17 @@ export class Q8WebGpuBackend {
             Math.min(limits.maxBufferSize, 512 * 1024 * 1024),
             256 * 1024 * 1024,
           ),
+          // T3 binds the whole [tokens][vocab] logits matrix: 256 x 248320
+          // f32 = 254 MB, above the WebGPU default 128 MB binding limit.
           maxStorageBufferBindingSize: Math.max(
-            Math.min(limits.maxStorageBufferBindingSize, 128 * 1024 * 1024),
+            Math.min(limits.maxStorageBufferBindingSize, 512 * 1024 * 1024),
             128 * 1024 * 1024,
+          ),
+          // T2's GDN recurrence reads q/k/v/beta/g/z/norm/state and writes
+          // state/out: 10 storage buffers, above the WebGPU default of 8.
+          maxStorageBuffersPerShaderStage: Math.min(
+            limits.maxStorageBuffersPerShaderStage,
+            12,
           ),
         },
       });
@@ -213,6 +596,7 @@ export class Q8WebGpuBackend {
   private resident = new Map<number, { buffer: any; cap: number }>();
   private nextHandle = 1;
   private chunkBytes: number;
+  private tokenTile: 32 | 64;
   private pipeline: any;
   private layout: any;
   private actBuf: any;
@@ -223,14 +607,27 @@ export class Q8WebGpuBackend {
   private siluPipeline: any;
   private siluDims = new Uint32Array(4);
   private siluDimsBuf: any;
+  private topkPipeline: any;
+  private topkDims = new Uint32Array(4);
+  private topkDimsBuf: any;
+  private topkIds: any;
+  private topkScores: any;
+  private topkStats: any;
+  private topkCapacity = 0;
+  private gdnPipeline: any;
+  private gdnDims = new Uint32Array(4);
+  private gdnDimsBuf: any;
 
   private constructor(
     private device: any,
     private memory: WebAssembly.Memory,
-    options: { chunkBytes?: number },
+    options: { chunkBytes?: number; tokenTile?: 32 | 64 },
   ) {
     this.chunkBytes = options.chunkBytes ?? DEFAULT_CHUNK_BYTES;
-    const module = device.createShaderModule({ code: Q8_GEMM_WGSL });
+    this.tokenTile = options.tokenTile ?? 32;
+    const module = device.createShaderModule({
+      code: this.tokenTile === 64 ? Q8_GEMM_WIDE_WGSL : Q8_GEMM_WGSL,
+    });
     this.pipeline = device.createComputePipeline({
       layout: 'auto',
       compute: { module, entryPoint: 'main' },
@@ -420,7 +817,7 @@ export class Q8WebGpuBackend {
           const pass = encoder.beginComputePass();
           pass.setPipeline(this.pipeline);
           pass.setBindGroup(0, chunk.ffnBind);
-          pass.dispatchWorkgroups(Math.ceil(chunk.n / 32), Math.ceil(tokens / 32), 1);
+          pass.dispatchWorkgroups(Math.ceil(chunk.n / 32), Math.ceil(tokens / this.tokenTile), 1);
           pass.end();
         }
       };
@@ -520,7 +917,7 @@ export class Q8WebGpuBackend {
           const pass = encoder.beginComputePass();
           pass.setPipeline(this.pipeline);
           pass.setBindGroup(0, chunk.bind);
-          pass.dispatchWorkgroups(Math.ceil(chunk.n / 32), Math.ceil(tokens / 32), 1);
+          pass.dispatchWorkgroups(Math.ceil(chunk.n / 32), Math.ceil(tokens / this.tokenTile), 1);
           pass.end();
         }
       }
@@ -595,7 +992,7 @@ export class Q8WebGpuBackend {
         const pass = encoder.beginComputePass();
         pass.setPipeline(this.pipeline);
         pass.setBindGroup(0, chunk.bind);
-        pass.dispatchWorkgroups(Math.ceil(chunk.n / 32), Math.ceil(tokens / 32), 1);
+        pass.dispatchWorkgroups(Math.ceil(chunk.n / 32), Math.ceil(tokens / this.tokenTile), 1);
         pass.end();
       }
       encoder.copyBufferToBuffer(this.outBuf, 0, this.readBuf, 0, outBytes);
@@ -693,7 +1090,7 @@ export class Q8WebGpuBackend {
           ],
         });
         pass.setBindGroup(0, bind);
-        pass.dispatchWorkgroups(Math.ceil(chunk.n / 32), Math.ceil(tokens / 32), 1);
+        pass.dispatchWorkgroups(Math.ceil(chunk.n / 32), Math.ceil(tokens / this.tokenTile), 1);
         pass.end();
       }
       // note: output writes are offset via `dims.row_base`; callers bind dstOffsetBytes
@@ -701,6 +1098,206 @@ export class Q8WebGpuBackend {
       return true;
     } catch {
       this.disabled = true;
+      return false;
+    }
+  }
+
+  /**
+   * GPU top-k over a GPU-resident `[tokens][vocab]` logits handle. One submit,
+   * one readback of (k ids + k scores + max/sum) per token, then wasm writes.
+   * `false` keeps the Rust streaming top-k fallback in place.
+   */
+  async topk(
+    logitsId: number,
+    vocab: number,
+    tokens: number,
+    k: number,
+    idsPtr: number,
+    scoresPtr: number,
+    statsPtr: number,
+  ): Promise<boolean> {
+    const src = this.resident.get(logitsId);
+    if (!src || k < 1 || k > 8 || tokens < 1 || tokens > 256) return false;
+    try {
+      if (!this.topkPipeline) {
+        const module = this.device.createShaderModule({ code: LOGITS_TOPK_WGSL });
+        this.topkPipeline = this.device.createComputePipeline({
+          layout: 'auto',
+          compute: { module, entryPoint: 'main' },
+        });
+        this.topkDimsBuf = this.device.createBuffer({
+          size: 16,
+          usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
+        });
+      }
+      // Buffers are sized once for the largest supported window: a second
+      // forward with more tokens must not overwrite a smaller allocation.
+      if (this.topkCapacity < tokens) {
+        this.topkIds?.destroy();
+        this.topkScores?.destroy();
+        this.topkStats?.destroy();
+        this.topkIds = this.device.createBuffer({
+          size: tokens * 8 * 4,
+          usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_SRC,
+        });
+        this.topkScores = this.device.createBuffer({
+          size: tokens * 8 * 4,
+          usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_SRC,
+        });
+        this.topkStats = this.device.createBuffer({
+          size: tokens * 2 * 4,
+          usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_SRC,
+        });
+        this.topkCapacity = tokens;
+      }
+      this.topkDims[0] = vocab;
+      this.topkDims[1] = tokens;
+      this.topkDims[2] = k;
+      this.topkDims[3] = 0;
+      this.device.queue.writeBuffer(this.topkDimsBuf, 0, this.topkDims);
+      const encoder = this.device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(this.topkPipeline);
+      pass.setBindGroup(0, this.device.createBindGroup({
+        layout: this.topkPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.topkDimsBuf } },
+          { binding: 1, resource: { buffer: src.buffer } },
+          { binding: 2, resource: { buffer: this.topkIds } },
+          { binding: 3, resource: { buffer: this.topkScores } },
+          { binding: 4, resource: { buffer: this.topkStats } },
+        ],
+      }));
+      pass.dispatchWorkgroups(tokens, 1, 1);
+      pass.end();
+      const idsBytes = tokens * 8 * 4;
+      const scoreBytes = tokens * 8 * 4;
+      const statsBytes = tokens * 2 * 4;
+      const total = idsBytes + scoreBytes + statsBytes;
+      encoder.copyBufferToBuffer(this.topkIds, 0, this.readBuf, 0, idsBytes);
+      encoder.copyBufferToBuffer(this.topkScores, 0, this.readBuf, idsBytes, scoreBytes);
+      encoder.copyBufferToBuffer(this.topkStats, 0, this.readBuf, idsBytes + scoreBytes, statsBytes);
+      this.device.queue.submit([encoder.finish()]);
+      await this.readBuf.mapAsync(GPU_MAP_READ, 0, total);
+      const mapped = new Uint8Array(this.readBuf.getMappedRange(0, total)).slice();
+      this.readBuf.unmap();
+      new Uint32Array(this.memory.buffer, idsPtr, tokens * 8).set(
+        new Uint32Array(mapped.buffer, 0, tokens * 8),
+      );
+      new Float32Array(this.memory.buffer, scoresPtr, tokens * 8).set(
+        new Float32Array(mapped.buffer, idsBytes, tokens * 8),
+      );
+      new Float32Array(this.memory.buffer, statsPtr, tokens * 2).set(
+        new Float32Array(mapped.buffer, idsBytes + scoreBytes, tokens * 2),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * GatedDeltaNet recurrence on the GPU. One workgroup per value head covers
+   * the whole token window, carrying the recurrent state between tokens.
+   * Returns false on any error so Rust keeps its verified CPU recurrence.
+   */
+  async gdn(
+    qPtr: number,
+    kPtr: number,
+    vPtr: number,
+    betaPtr: number,
+    gPtr: number,
+    zPtr: number,
+    normPtr: number,
+    statePtr: number,
+    tokens: number,
+    heads: number,
+    outPtr: number,
+    stateOutPtr: number,
+  ): Promise<boolean> {
+    if (heads !== 16 || tokens === 0 || tokens > 256) return false;
+    try {
+      if (!this.gdnPipeline) {
+        const module = this.device.createShaderModule({ code: GDN_RECURRENCE_WGSL });
+        this.gdnPipeline = this.device.createComputePipeline({
+          layout: 'auto',
+          compute: { module, entryPoint: 'main' },
+        });
+        this.gdnDimsBuf = this.device.createBuffer({
+          size: 16,
+          usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
+        });
+      }
+      const qLen = tokens * heads * 128 * 4;
+      const sLen = heads * 128 * 128 * 4;
+      const upload = (ptr: number, bytes: number): any => {
+        const buf = this.device.createBuffer({
+          size: bytes,
+          usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_DST,
+        });
+        this.device.queue.writeBuffer(buf, 0, this.f32At(ptr, bytes / 4));
+        return buf;
+      };
+      const q = upload(qPtr, qLen);
+      const k = upload(kPtr, qLen);
+      const v = upload(vPtr, qLen);
+      const beta = upload(betaPtr, tokens * heads * 4);
+      const g = upload(gPtr, tokens * heads * 4);
+      const z = upload(zPtr, qLen);
+      const norm = upload(normPtr, 128 * 4);
+      const state = upload(statePtr, sLen);
+      const stateOut = this.device.createBuffer({
+        size: sLen,
+        usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_SRC,
+      });
+      const out = this.device.createBuffer({
+        size: qLen,
+        usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_SRC,
+      });
+      this.gdnDims[0] = tokens;
+      this.gdnDims[1] = heads;
+      this.gdnDims[2] = 0;
+      this.gdnDims[3] = 0;
+      this.device.queue.writeBuffer(this.gdnDimsBuf, 0, this.gdnDims);
+      const encoder = this.device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(this.gdnPipeline);
+      pass.setBindGroup(0, this.device.createBindGroup({
+        layout: this.gdnPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.gdnDimsBuf } },
+          { binding: 1, resource: { buffer: q } },
+          { binding: 2, resource: { buffer: k } },
+          { binding: 3, resource: { buffer: v } },
+          { binding: 4, resource: { buffer: beta } },
+          { binding: 5, resource: { buffer: g } },
+          { binding: 6, resource: { buffer: z } },
+          { binding: 7, resource: { buffer: norm } },
+          { binding: 8, resource: { buffer: state } },
+          { binding: 9, resource: { buffer: stateOut } },
+          { binding: 10, resource: { buffer: out } },
+        ],
+      }));
+      pass.dispatchWorkgroups(heads, 1, 1);
+      pass.end();
+      encoder.copyBufferToBuffer(out, 0, this.readBuf, 0, qLen);
+      // The committed prefix state is the state at the first row, already in
+      // wasm; the final state is scratch. Avoid the 1 MiB readback unless a
+      // caller explicitly asks for it.
+      const finalBytes = stateOutPtr === 0 ? qLen : qLen + sLen;
+      if (stateOutPtr !== 0) {
+        encoder.copyBufferToBuffer(stateOut, 0, this.readBuf, qLen, sLen);
+      }
+      this.device.queue.submit([encoder.finish()]);
+      await this.readBuf.mapAsync(GPU_MAP_READ, 0, finalBytes);
+      const mapped = new Uint8Array(this.readBuf.getMappedRange(0, finalBytes)).slice();
+      this.readBuf.unmap();
+      this.f32At(outPtr, qLen / 4).set(new Float32Array(mapped.buffer, 0, qLen / 4));
+      if (stateOutPtr !== 0) {
+        this.f32At(stateOutPtr, sLen / 4).set(new Float32Array(mapped.buffer, qLen, sLen / 4));
+      }
+      return true;
+    } catch {
       return false;
     }
   }

@@ -34,6 +34,30 @@ import { PermanentTaskError } from '../../executor/errors';
 /** BD3LM was trained with 32-token blocks. */
 export const THEIA_BLOCK_SIZE = 32;
 /**
+ * Forward window for `phase: 'generate'`. The 32-token grid is the training
+ * block and stays fixed for the validator's probability vectors; a larger
+ * *forward* window simply denoises several adjacent blocks in one pass, which
+ * amortises weight loads and GPU round trips across more output tokens.
+ * Steps are untouched: every window still runs the same commit/stability loop.
+ * Configured via FLAXIA_THEIA_FORWARD_BLOCK (32..256, default 32).
+ */
+export const THEIA_MAX_FORWARD_BLOCK = 256;
+
+export function resolveForwardBlock(value: unknown): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(parsed)) return THEIA_BLOCK_SIZE;
+  const rounded = Math.round(parsed / THEIA_BLOCK_SIZE) * THEIA_BLOCK_SIZE;
+  return Math.min(
+    THEIA_MAX_FORWARD_BLOCK,
+    Math.max(THEIA_BLOCK_SIZE, rounded),
+  );
+}
+
+export const THEIA_FORWARD_BLOCK_TOKENS = resolveForwardBlock(
+  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+    ?.FLAXIA_THEIA_FORWARD_BLOCK,
+);
+/**
  * Consecutive forwards that must predict the same top-1 token for every
  * still-masked position before the rest of a block is committed at once.
  */
@@ -333,7 +357,9 @@ async function denoiseChunk(
   let stable = false;
   // Indexed by chunk-relative position. A slot is filled when its token is
   // committed, then normalized into the 32-long block-level array below.
-  const committedProbs: Array<number | undefined> = new Array(THEIA_BLOCK_SIZE);
+  const committedProbs: Array<number | undefined> = new Array(
+    Math.max(THEIA_BLOCK_SIZE, end - start),
+  );
 
   const commit = (row: TopOneRow): void => {
     tokens[row.position] = row.token;
@@ -574,16 +600,16 @@ export async function runTheiaInference(
     const tokens = [...prompt, ...new Array(newTokens).fill(maskId)];
     let stepsRun = 0;
     let eosCommitted = false;
-    // Walk the response region left to right, one 32-token block at a time.
-    // A block is not left until its own stop rule fires; the response budget
-    // is `newTokens`, the forward budget is `totalBudget`.
+    // Walk the response region left to right in forward windows. A wider
+    // window denoises several training blocks per forward (same steps, same
+    // commit rule), which amortises GPU weight loads and round trips.
     for (
       let blockStart = prompt.length;
       blockStart < tokens.length && stepsRun < totalBudget && !eosCommitted;
-      blockStart += THEIA_BLOCK_SIZE
+      blockStart += THEIA_FORWARD_BLOCK_TOKENS
     ) {
       throwIfCancelled(options.isCancelled);
-      const blockEnd = Math.min(tokens.length, blockStart + THEIA_BLOCK_SIZE);
+      const blockEnd = Math.min(tokens.length, blockStart + THEIA_FORWARD_BLOCK_TOKENS);
       // The block cap is the response budget left, not the host's per-block
       // `steps` hint. Otherwise an 8-forward cap on a 32-token block would
       // commit the tail from ONE final prediction, which can contain EOS and

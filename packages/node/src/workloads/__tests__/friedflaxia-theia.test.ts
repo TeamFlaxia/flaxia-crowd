@@ -7,6 +7,7 @@ import {
   THEIA_MAX_CONTEXT_TOKENS,
   buildChatTokens,
   decodeSpan,
+  resolveForwardBlock,
   runTheiaInference,
   tokenizeCanvas,
 } from '../friedflaxia/theia';
@@ -165,6 +166,23 @@ describe('theia model pinning', () => {
 
   it('keeps the SDK canvas bound equal to the executor bound', () => {
     expect(MAX_THEIA_CANVAS_CHARS).toBe(THEIA_MAX_CANVAS_CHARS);
+  });
+});
+
+describe('theia forward window', () => {
+  it('keeps the trained 32-token block as the default', () => {
+    expect(resolveForwardBlock(undefined)).toBe(32);
+    expect(resolveForwardBlock('')).toBe(32);
+    expect(resolveForwardBlock('nonsense')).toBe(32);
+  });
+
+  it('rounds to whole training blocks and clamps to the supported range', () => {
+    expect(resolveForwardBlock('64')).toBe(64);
+    expect(resolveForwardBlock('128')).toBe(128);
+    expect(resolveForwardBlock(256)).toBe(256);
+    expect(resolveForwardBlock(300)).toBe(256);
+    expect(resolveForwardBlock(48)).toBe(64);
+    expect(resolveForwardBlock('16')).toBe(32);
   });
 });
 
