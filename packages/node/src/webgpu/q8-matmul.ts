@@ -624,7 +624,7 @@ export class Q8WebGpuBackend {
     options: { chunkBytes?: number; tokenTile?: 32 | 64 },
   ) {
     this.chunkBytes = options.chunkBytes ?? DEFAULT_CHUNK_BYTES;
-    this.tokenTile = options.tokenTile ?? 32;
+    this.tokenTile = options.tokenTile ?? 64;
     const module = device.createShaderModule({
       code: this.tokenTile === 64 ? Q8_GEMM_WIDE_WGSL : Q8_GEMM_WGSL,
     });

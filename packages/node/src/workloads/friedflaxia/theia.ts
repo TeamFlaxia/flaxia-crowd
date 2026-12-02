@@ -39,7 +39,7 @@ export const THEIA_BLOCK_SIZE = 32;
  * *forward* window simply denoises several adjacent blocks in one pass, which
  * amortises weight loads and GPU round trips across more output tokens.
  * Steps are untouched: every window still runs the same commit/stability loop.
- * Configured via FLAXIA_THEIA_FORWARD_BLOCK (32..256, default 32).
+ * Configured via FLAXIA_THEIA_FORWARD_BLOCK (32..256, default 256).
  */
 export const THEIA_MAX_FORWARD_BLOCK = 256;
 
@@ -55,7 +55,7 @@ export function resolveForwardBlock(value: unknown): number {
 
 export const THEIA_FORWARD_BLOCK_TOKENS = resolveForwardBlock(
   (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
-    ?.FLAXIA_THEIA_FORWARD_BLOCK,
+    ?.FLAXIA_THEIA_FORWARD_BLOCK ?? THEIA_MAX_FORWARD_BLOCK,
 );
 /**
  * Consecutive forwards that must predict the same top-1 token for every

@@ -464,7 +464,7 @@ describe('theia executor', () => {
     expect(result.steps).toBe(6);
   });
 
-  it('advances to the next 32-token block only after the current block stabilizes', async () => {
+  it('advances the forward window only after it stabilizes', async () => {
     const model = fakeModel();
     const promptLength = buildChatTokens(model, payload().messages).length;
     const result = await runTheiaInference(
@@ -472,17 +472,16 @@ describe('theia executor', () => {
       payload({ phase: 'generate', canvas: undefined, maxNewTokens: 64, steps: 8 }),
     );
     expect(result.output).toBe('X'.repeat(64));
-    expect(result.steps).toBe(4); // two forwards per 32-token block
+    // One 256-token forward window covers the whole 64-token response; the
+    // unchanged top-1 set on the second forward commits all remaining slots.
+    expect(result.steps).toBe(2);
     const calls = model.denoise_topk.mock.calls;
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(2);
     const relative = calls.map((call) =>
       (call[1] as number[]).map((position) => position - promptLength),
     );
-    expect(relative[0]).toHaveLength(32);
-    expect(relative.slice(0, 2).flat().every((position) => position < 32)).toBe(true);
-    expect(relative.slice(2).flat().every((position) => position >= 32 && position < 64)).toBe(
-      true,
-    );
+    expect(relative[0]).toHaveLength(64);
+    expect(relative.flat().every((position) => position >= 0 && position < 64)).toBe(true);
   });
 
   it('honors the global maxSteps budget across blocks', async () => {
@@ -503,8 +502,8 @@ describe('theia executor', () => {
     const relative = model.denoise_topk.mock.calls.flatMap((call) =>
       (call[1] as number[]).map((position) => position - promptLength),
     );
-    // The budget ran out inside the first block, so no second block was opened.
-    expect(Math.max(...relative)).toBeLessThan(32);
+    // The budget ran out inside the first forward window.
+    expect(Math.max(...relative)).toBeLessThan(256);
   });
 
   it('stops generation when <|im_end|> is committed', async () => {
@@ -630,7 +629,7 @@ describe('theia generate block cap and EOS padding', () => {
     } as never;
   }
 
-  it('commits a whole 32-token block with real forwards while the budget remains', async () => {
+  it('commits a whole forward window with real forwards while the budget remains', async () => {
     // Predictions differ on every forward, so only the per-block cap could
     // batch-finalize the tail from the last prediction.
     const model = predictingModel((forward) => ({ token: 88 + forward, probability: 0.9 }));
@@ -638,10 +637,10 @@ describe('theia generate block cap and EOS padding', () => {
       model,
       payload({ phase: 'generate', canvas: undefined, maxNewTokens: 64, steps: 8 }),
     );
-    const block = Array.from({ length: 32 }, (_, index) => 32 - index);
+    const block = Array.from({ length: 64 }, (_, index) => 64 - index);
     // `steps: 8` is only a host hint here: each forward still sees one fewer
     // masked position, so no tail was committed from a single final prediction.
-    expect(model.calls.map((positions) => positions.length)).toEqual([...block, ...block]);
+    expect(model.calls.map((positions) => positions.length)).toEqual(block);
     expect(model.calls).toHaveLength(64);
     expect(result.steps).toBe(64);
     expect(result.output).toHaveLength(64);
