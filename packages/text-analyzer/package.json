@@ -12,8 +12,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@flaxia/sdk": "*",
-    "@flaxia/node": "*"
+    "@flaxia/node": "*",
+    "@flaxia/sdk": "*"
   },
   "devDependencies": {
     "vitest": "^4.1.11"
