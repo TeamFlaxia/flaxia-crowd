@@ -18,10 +18,10 @@
     "dev:text-analyzer": "npm run dev --workspace=packages/text-analyzer"
   },
   "devDependencies": {
-    "esbuild": "^0.28.0",
+    "esbuild": "^0.28.1",
     "jsdom": "^29.1.1",
     "miniflare": "3.20250718.3",
     "typescript": "^6.0.3",
-    "vite": "^8.0.13"
+    "vite": "^8.1.6"
   }
 }
