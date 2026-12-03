@@ -23,7 +23,7 @@
     "test:watch": "vitest"
   },
   "devDependencies": {
-    "vite-plugin-dts": "^3.9.1",
-    "vitest": "^4.1.6"
+    "vite-plugin-dts": "^5.1.2",
+    "vitest": "^4.1.11"
   }
 }
