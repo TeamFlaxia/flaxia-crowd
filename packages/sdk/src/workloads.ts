@@ -18,6 +18,7 @@ export const WORKLOAD_TYPES = [
   'cc-extract',
   'embed-gemma',
   'theia-inference',
+  'federated-update',
 ] as const satisfies readonly WorkloadType[];
 
 /**
@@ -38,6 +39,7 @@ export const ROUTABLE_WORKLOADS = [
   'cc-extract',
   'embed-gemma',
   'theia-inference',
+  'federated-update',
 ] as const satisfies readonly WorkloadType[];
 
 /**
@@ -78,6 +80,8 @@ export const DEFAULT_WORKLOAD_TIMEOUT_MS: Readonly<Record<WorkloadType, number>>
   // Diffusion inference needs the cold model load plus expertCount × denoise
   // steps, so it gets a larger budget until the executor is measured.
   'theia-inference': 1_800_000,
+  // A handful of 64-dimensional gradient steps; the bound is for a slow phone.
+  'federated-update': 120_000,
 };
 
 /** Narrowing guard for untrusted input (HTTP bodies, postMessage, storage). */
