@@ -36,10 +36,12 @@ import {
   createSubscribeToken,
   verifySubscribeToken,
   SUBSCRIBE_TOKEN_TTL_MS,
+  createWebhookSignature,
   clampByteCapacity,
   MAX_WARM_MODEL_LAYERS,
   MAX_NODE_EXPERT_CAPABILITIES,
 } from '../security'
+import { aggregateFederatedDeltas, validateFederatedUpdatePayload } from './federated'
 
 // Re-exported from @flaxia/sdk so hosts, worker and node share one definition.
 export { isHeavyWorkload } from '@flaxia/sdk'
@@ -672,6 +674,63 @@ app.get('/subscribe', async (c) => {
   return upgradeResponse(resp, SUBSCRIBE_PROTOCOL)
 })
 
+// --- Federated dwell-time aggregation ---
+
+app.post('/federated/aggregate', async (c) => {
+  const tenantId = await resolveCallerTenant(c.env, c.req.header('Authorization'))
+  if (!tenantId) return c.json({ error: 'Unauthorized' }, 401)
+
+  const rawBody = await c.req.text()
+  if (!validatePayloadSize(c.env, rawBody)) return c.json({ error: 'Payload too large' }, 413)
+
+  let body: unknown
+  try {
+    body = JSON.parse(rawBody)
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400)
+  }
+
+  const aggregated = aggregateFederatedDeltas(body as never)
+  if (!aggregated.ok) return c.json({ error: aggregated.error }, 400)
+
+  let delivered = false
+  const callbackUrl = (body as { callbackUrl?: unknown }).callbackUrl
+  if (callbackUrl !== undefined) {
+    const safeUrl = typeof callbackUrl === 'string' ? validateCallbackUrl(callbackUrl) : null
+    if (!safeUrl) return c.json({ error: 'Invalid callbackUrl' }, 400)
+    const secret = c.env.WEBHOOK_SIGNING_SECRET
+    if (!secret) return c.json({ error: 'Webhook signing is not configured' }, 400)
+
+    const payload = JSON.stringify({
+      taskId: `federated-${aggregated.result.round}-${crypto.randomUUID()}`,
+      status: 'done',
+      result: { output: aggregated.result },
+    })
+    const timestamp = String(Math.floor(Date.now() / 1000))
+    const nonce = crypto.randomUUID()
+    const signature = await createWebhookSignature(secret, timestamp, nonce, payload)
+    try {
+      const response = await fetch(safeUrl, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Flaxia-Signature': signature,
+          'X-Flaxia-Timestamp': timestamp,
+          'X-Flaxia-Nonce': nonce,
+        },
+        body: payload,
+        signal: AbortSignal.timeout(5000),
+      })
+      delivered = response.ok
+    } catch {
+      delivered = false
+    }
+  }
+
+  return c.json({ ok: true, aggregate: aggregated.result, delivered })
+})
+
 // --- Task submission & polling ---
 
 app.post('/tasks', async (c) => {
@@ -714,6 +773,11 @@ app.post('/tasks', async (c) => {
   if (body.workload === 'vector-embed') {
     const embedError = validateVectorEmbedPayload(body.payload)
     if (embedError) return c.json({ error: embedError }, 400)
+  }
+
+  if (body.workload === 'federated-update') {
+    const federatedError = validateFederatedUpdatePayload(body.payload)
+    if (federatedError) return c.json({ error: federatedError }, 400)
   }
 
   if (body.workload === 'theia-inference') {

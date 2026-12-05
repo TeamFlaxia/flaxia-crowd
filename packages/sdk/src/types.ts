@@ -16,7 +16,8 @@ export type WorkloadType =
   | 'nudenet'
   | 'cc-extract'
   | 'embed-gemma'
-  | 'theia-inference';
+  | 'theia-inference'
+  | 'federated-update';
 
 // --- AI Inference ---
 
@@ -671,6 +672,53 @@ export interface EmbedGemmaResult {
   durationMs: number;
 }
 
+// --- Federated dwell-time updates ---
+//
+// The host sends only feature/reward pairs for one local round. The node
+// computes a small gradient delta and returns it; raw events never leave the
+// browser. The orchestrator can average deltas from several nodes with
+// `POST /federated/aggregate` and deliver the resulting theta back to the host.
+
+export interface FederatedUpdatePayload {
+  round: number;
+  modelVersion: string;
+  priorFingerprint: string;
+  dim: number;
+  /**
+   * L2-clipped local delta computed inside the host's E2EE boundary. The raw
+   * preference vector and per-event features never leave the browser.
+   */
+  delta: number[];
+  /** Number of local observations behind the delta. */
+  sampleCount: number;
+  /** Node-side L2 clip; defaults to 1. */
+  clipNorm?: number;
+  /** Node-side Gaussian noise sigma for local differential privacy. */
+  noiseSigma?: number;
+}
+
+export interface FederatedUpdateResult {
+  kind: 'federated-update';
+  round: number;
+  modelVersion: string;
+  priorFingerprint: string;
+  sampleCount: number;
+  delta: number[];
+  loss: number;
+  durationMs: number;
+}
+
+export interface FederatedAggregateResult {
+  kind: 'federated-aggregate';
+  round: number;
+  modelVersion: string;
+  priorFingerprint: string;
+  sampleCount: number;
+  /** Updated weights: `theta + weightedMean(delta)`. */
+  theta: number[];
+  durationMs: number;
+}
+
 // --- Core Task Types ---
 
 /** Scheduling hints any workload payload may carry. */
@@ -698,6 +746,7 @@ export type TaskPayload = (
   | CcExtractPayload
   | EmbedGemmaPayload
   | TheiaInferencePayload
+  | FederatedUpdatePayload
 ) & TaskPayloadRouting;
 
 export interface TaskRecord {
