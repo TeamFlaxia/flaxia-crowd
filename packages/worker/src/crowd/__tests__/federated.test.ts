@@ -6,8 +6,10 @@ const payload = {
   modelVersion: 'dwell-v1',
   priorFingerprint: 'abc',
   dim: 2,
-  theta: [1, 1],
-  events: [{ features: [0.5, 0.5], reward: 0.7 }],
+  delta: [0.5, -0.5],
+  sampleCount: 7,
+  clipNorm: 1,
+  noiseSigma: 0.01,
 };
 
 describe('validateFederatedUpdatePayload', () => {
@@ -15,12 +17,16 @@ describe('validateFederatedUpdatePayload', () => {
     expect(validateFederatedUpdatePayload(payload)).toBeNull();
   });
 
-  it('rejects a mismatched theta length', () => {
-    expect(validateFederatedUpdatePayload({ ...payload, theta: [1] })).toMatch(/theta/);
+  it('rejects a mismatched delta length', () => {
+    expect(validateFederatedUpdatePayload({ ...payload, delta: [1] })).toMatch(/delta/);
   });
 
-  it('rejects an empty event list', () => {
-    expect(validateFederatedUpdatePayload({ ...payload, events: [] })).toMatch(/events/);
+  it('rejects a non-positive sample count', () => {
+    expect(validateFederatedUpdatePayload({ ...payload, sampleCount: 0 })).toMatch(/sampleCount/);
+  });
+
+  it('rejects an out-of-range noise sigma', () => {
+    expect(validateFederatedUpdatePayload({ ...payload, noiseSigma: 2 })).toMatch(/noiseSigma/);
   });
 });
 

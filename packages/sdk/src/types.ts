@@ -679,25 +679,22 @@ export interface EmbedGemmaResult {
 // browser. The orchestrator can average deltas from several nodes with
 // `POST /federated/aggregate` and deliver the resulting theta back to the host.
 
-export interface FederatedUpdateEvent {
-  /** Projected feature vector, length `dim`. */
-  features: number[];
-  /** Reward in roughly [-1, 1]. */
-  reward: number;
-  /** Optional sample weight, defaults to 1. */
-  weight?: number;
-}
-
 export interface FederatedUpdatePayload {
   round: number;
   modelVersion: string;
   priorFingerprint: string;
   dim: number;
-  /** Current model weights, length `dim`. */
-  theta: number[];
-  /** Local step size; defaults to 0.05. */
-  learningRate?: number;
-  events: FederatedUpdateEvent[];
+  /**
+   * L2-clipped local delta computed inside the host's E2EE boundary. The raw
+   * preference vector and per-event features never leave the browser.
+   */
+  delta: number[];
+  /** Number of local observations behind the delta. */
+  sampleCount: number;
+  /** Node-side L2 clip; defaults to 1. */
+  clipNorm?: number;
+  /** Node-side Gaussian noise sigma for local differential privacy. */
+  noiseSigma?: number;
 }
 
 export interface FederatedUpdateResult {

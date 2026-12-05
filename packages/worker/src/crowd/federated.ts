@@ -1,7 +1,8 @@
 import type { FederatedAggregateResult } from '@flaxia/sdk';
 
 const MAX_DIM = 256;
-const MAX_EVENTS = 2_000;
+const MAX_CLIP_NORM = 10;
+const MAX_NOISE_SIGMA = 1;
 const MAX_DELTAS = 1_024;
 
 export interface FederatedDeltaInput {
@@ -29,8 +30,8 @@ function isFiniteVector(value: unknown, dim: number): value is number[] {
 
 /**
  * Validate a `federated-update` task before it occupies a volunteer node.
- * Mirrors the node-side validator, but stays here so malformed payloads are
- * rejected with a useful 400 instead of failing on a device.
+ * The payload is already a clipped local delta; raw feature vectors, rewards
+ * and the preference vector are never part of the contract.
  */
 export function validateFederatedUpdatePayload(payload: unknown): string | null {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return 'payload must be an object';
@@ -44,36 +45,21 @@ export function validateFederatedUpdatePayload(payload: unknown): string | null 
   if (!Number.isSafeInteger(dim) || Number(dim) < 1 || Number(dim) > MAX_DIM) {
     return `payload.dim must be within 1..${MAX_DIM}`;
   }
-  const width = Number(dim);
-  if (!isFiniteVector(body.theta, width)) return 'payload.theta must match dim';
-
-  if (!Array.isArray(body.events) || body.events.length === 0 || body.events.length > MAX_EVENTS) {
-    return `payload.events must contain 1..${MAX_EVENTS} entries`;
+  if (!isFiniteVector(body.delta, Number(dim))) return 'payload.delta must match dim';
+  if (!Number.isSafeInteger(body.sampleCount) || Number(body.sampleCount) < 1) {
+    return 'payload.sampleCount must be a positive integer';
   }
 
-  for (let index = 0; index < body.events.length; index += 1) {
-    const event = body.events[index];
-    if (!event || typeof event !== 'object' || Array.isArray(event)) {
-      return `payload.events[${index}] must be an object`;
-    }
-    const record = event as Record<string, unknown>;
-    if (!isFiniteVector(record.features, width)) {
-      return `payload.events[${index}].features must match dim`;
-    }
-    if (typeof record.reward !== 'number' || !Number.isFinite(record.reward)) {
-      return `payload.events[${index}].reward must be finite`;
-    }
-    if (record.weight !== undefined) {
-      if (typeof record.weight !== 'number' || !Number.isFinite(record.weight) || record.weight < 0) {
-        return `payload.events[${index}].weight is invalid`;
-      }
+  if (body.clipNorm !== undefined) {
+    const clip = Number(body.clipNorm);
+    if (!Number.isFinite(clip) || clip <= 0 || clip > MAX_CLIP_NORM) {
+      return `payload.clipNorm must be within (0, ${MAX_CLIP_NORM}]`;
     }
   }
-
-  if (body.learningRate !== undefined) {
-    const rate = body.learningRate;
-    if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0 || rate > 1) {
-      return 'payload.learningRate must be within (0, 1]';
+  if (body.noiseSigma !== undefined) {
+    const sigma = Number(body.noiseSigma);
+    if (!Number.isFinite(sigma) || sigma < 0 || sigma > MAX_NOISE_SIGMA) {
+      return `payload.noiseSigma must be within [0, ${MAX_NOISE_SIGMA}]`;
     }
   }
 

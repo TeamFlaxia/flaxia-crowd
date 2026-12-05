@@ -6,46 +6,60 @@ const base = {
   modelVersion: 'dwell-v1',
   priorFingerprint: 'fingerprint',
   dim: 2,
-  theta: [0, 0],
-  learningRate: 0.1,
+  sampleCount: 4,
+  clipNorm: 1,
 };
 
 describe('handleFederatedUpdate', () => {
-  it('returns one gradient step scaled by the sample count', async () => {
+  it('clips an oversized local delta to the node-side norm', async () => {
     const result = await handleFederatedUpdate({
       ...base,
-      events: [{ features: [1, 2], reward: 1 }],
+      delta: [2, 0],
+      noiseSigma: 0,
     });
 
     expect(result.kind).toBe('federated-update');
-    expect(result.sampleCount).toBe(1);
-    expect(result.loss).toBe(1);
-    expect(result.delta.map((value: number) => Number(value.toFixed(6)))).toEqual([0.1, 0.2]);
+    expect(result.sampleCount).toBe(4);
+    expect(result.delta.map((value: number) => Number(value.toFixed(6)))).toEqual([1, 0]);
   });
 
-  it('weights events by their sample weight', async () => {
+  it('preserves a delta that is already inside the clip norm', async () => {
     const result = await handleFederatedUpdate({
       ...base,
-      events: [
-        { features: [1, 0], reward: 1, weight: 3 },
-        { features: [0, 1], reward: -1, weight: 1 },
-      ],
+      delta: [0.1, -0.2],
+      noiseSigma: 0,
     });
 
-    expect(result.sampleCount).toBe(4);
-    expect(result.delta.map((value: number) => Number(value.toFixed(6)))).toEqual([0.075, -0.025]);
+    expect(result.delta.map((value: number) => Number(value.toFixed(6)))).toEqual([0.1, -0.2]);
   });
 
-  it('rejects a feature vector that does not match dim', async () => {
+  it('adds finite local DP noise when requested', async () => {
+    const result = await handleFederatedUpdate({
+      ...base,
+      delta: [0.1, 0],
+      noiseSigma: 0.01,
+    });
+
+    expect(result.delta).toHaveLength(2);
+    expect(result.delta.every((value: number) => Number.isFinite(value))).toBe(true);
+  });
+
+  it('rejects a delta that does not match dim', async () => {
     await expect(
       handleFederatedUpdate({
         ...base,
-        events: [{ features: [1], reward: 1 }],
+        delta: [1],
       }),
-    ).rejects.toThrow(/features must match dim/);
+    ).rejects.toThrow(/delta must match dim/);
   });
 
-  it('rejects an empty event list', async () => {
-    await expect(handleFederatedUpdate({ ...base, events: [] })).rejects.toThrow(/events must contain/);
+  it('rejects a non-positive sample count', async () => {
+    await expect(
+      handleFederatedUpdate({
+        ...base,
+        delta: [1, 0],
+        sampleCount: 0,
+      }),
+    ).rejects.toThrow(/sampleCount/);
   });
 });
