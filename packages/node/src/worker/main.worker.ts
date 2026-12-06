@@ -243,6 +243,9 @@ async function runWorkload(
       // signal. Theia emits no tokens, so without it an abort could not reach
       // the denoise loop until the full forward budget was spent.
       return await theia.handleTheiaInference(payload, yieldToThrottle, undefined, isCancelled);
+    case 'federated-update':
+      const federated = await import('../workloads/federated-update');
+      return await federated.handleFederatedUpdate(payload as any);
     default:
       throw new Error(`Unknown workload type: ${workload}`);
   }
