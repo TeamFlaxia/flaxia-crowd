@@ -93,6 +93,19 @@ npm run test      # 全パッケージのテスト
 
 ---
 
+## Credits
+
+- [Cloudflare Workers / Durable Objects](https://workers.cloudflare.com/) — オーケストレーションとシグナリング
+- [Hono](https://hono.dev/) — Worker の HTTP レイヤー
+- [FriedFlaxia](https://github.com/TeamFlaxia/friedflaxia) — ブラウザ / ネイティブノード向け GGUF 推論エンジン
+- [browser_wasi_shim](https://github.com/bjorn3/browser_wasi_shim)（bjorn3）— ブラウザ内 WASI ホスト
+- [mp4box.js](https://github.com/gpac/mp4box.js) / [parse5](https://github.com/inikulin/parse5) / [Rollup](https://rollupjs.org/) — メディア処理、HTML 解析、バンドル
+- [Vite](https://vite.dev/) / [Vitest](https://vitest.dev/) — ビルドとテスト
+- Rust クレート（ネイティブノード）: [Tokio](https://tokio.rs/)、[tokio-tungstenite](https://github.com/snapview/tokio-tungstenite)、[clap](https://github.com/clap-rs/clap)、[serde](https://serde.rs/)、[reqwest](https://github.com/seanmonstar/reqwest)、[image](https://github.com/image-rs/image)、[tracing](https://github.com/tokio-rs/tracing)
+- モデル: [PLaMo 3 Translate](https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF)（Preferred Networks）、[LiquidAI d1-omni](https://huggingface.co/LiquidAI/d1-omni-600M-GGUF)、EmbeddingGemma（Google）、[NudeNet](https://huggingface.co/deepghs/nudenet_onnx)、[Qwen](https://huggingface.co/Qwen)
+
+---
+
 ## ライセンス
 
 このリポジトリは AGPL-3.0-only です。詳細は [LICENSE](./LICENSE) を参照してください。
