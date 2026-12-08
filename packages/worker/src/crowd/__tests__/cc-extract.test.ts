@@ -1,4 +1,4 @@
-/// <reference types="@cloudflare/vitest-pool-workers" />
+/// <reference types="@cloudflare/vitest-plugin/types" />
 /**
  * `POST /crowd/tasks` boundary validation for `cc-extract`.
  *

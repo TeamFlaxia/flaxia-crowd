@@ -1,4 +1,4 @@
-/// <reference types="@cloudflare/vitest-pool-workers" />
+/// <reference types="@cloudflare/vitest-plugin/types" />
 import { describe, it, expect } from 'vitest';
 import { validateEmbedGemmaPayload } from '../index';
 

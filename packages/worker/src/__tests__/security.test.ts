@@ -1,4 +1,4 @@
-/// <reference types="@cloudflare/vitest-pool-workers" />
+/// <reference types="@cloudflare/vitest-plugin/types" />
 import { describe, expect, it } from 'vitest';
 import { createNodeToken, resolveTenantIdFromDb, validateCallbackUrl, verifyNodeToken } from '../security';
 import { TEST_NODE_TOKEN_SECRET } from '../worker/__tests__/testSecrets';
