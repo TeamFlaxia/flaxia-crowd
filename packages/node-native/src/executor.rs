@@ -86,6 +86,30 @@ impl Runner {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        // The child decodes fully attacker-controlled images and is contained
+        // only by rlimits, so make the little containment available without a
+        // full sandbox real: a dedicated session/process group (so descendants
+        // can be killed as a group), no privilege gain, and death with the node.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: the closure only calls async-signal-safe syscalls
+            // (setsid/prctl) and allocates nothing.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         command
     }
 
@@ -163,6 +187,17 @@ impl Runner {
 }
 
 async fn terminate(child: &mut Child) {
+    // The child is a session leader (setsid in `command`), so its process
+    // group id equals its pid. Kill the whole group: a decoder exploit that
+    // forked a grandchild must not survive the task, and rlimits are
+    // per-process. The pid cannot be reused while the child is unreaped.
+    #[cfg(target_os = "linux")]
+    if let Some(pid) = child.id() {
+        // SAFETY: kill takes plain integers; a missing group just returns ESRCH.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
     // kill() also waits, so no next task starts while the old process is alive.
     if !matches!(child.try_wait(), Ok(Some(_))) {
         let _ = child.kill().await;
