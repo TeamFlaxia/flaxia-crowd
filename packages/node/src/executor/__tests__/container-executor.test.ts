@@ -111,6 +111,14 @@ describe('container memoryLimitMb enforcement (#10-4)', () => {
     expect(() => resolveMemoryLimitMb(Number.NaN)).toThrow(/finite number/);
   });
 
+  it('rejects a LEB128 value that does not fit in 32 bits instead of wrapping it', () => {
+    // Initial pages encoded as 2^32 ([0x80,0x80,0x80,0x80,0x10]): 32-bit math
+    // would truncate this to 0 and let a memory64 module look tiny.
+    const section = [0x01, 0x00, 0x80, 0x80, 0x80, 0x80, 0x10];
+    const binary = new Uint8Array([...WASM_MAGIC, 0x05, ...uleb(section.length), ...section]);
+    expect(() => parseWasmMemoryLimits(binary)).toThrow(/out of range/);
+  });
+
   it('reads the declared memory section', () => {
     const limits = parseWasmMemoryLimits(wasmWithMemory(16, 32));
     expect(limits.initialBytes).toBe(16 * WASM_PAGE_SIZE);

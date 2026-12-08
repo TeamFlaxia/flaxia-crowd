@@ -208,8 +208,12 @@ function readULEB128(binary: Uint8Array, start: number): { value: number; next: 
   for (;;) {
     if (offset >= binary.byteLength) throw new Error('Invalid WASM image: truncated LEB128 value');
     const byte = binary[offset++];
-    result |= (byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return { value: result >>> 0, next: offset };
+    // Accumulate with multiplication, not `<<`: a 5th byte would otherwise
+    // wrap into 32 bits and could make a memory64 module's real maximum look
+    // small enough to pass the memoryLimitMb check.
+    result += (byte & 0x7f) * 2 ** shift;
+    if (result > 0xffffffff) throw new Error('Invalid WASM image: LEB128 value out of range');
+    if ((byte & 0x80) === 0) return { value: result, next: offset };
     shift += 7;
     if (shift > 28) throw new Error('Invalid WASM image: oversized LEB128 value');
   }

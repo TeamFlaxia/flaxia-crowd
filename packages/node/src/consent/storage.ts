@@ -239,6 +239,30 @@ let stateEpoch = 0;
 let pendingGesture: { noticeVersion: number; at: number } | null = null;
 let hostManagedConsentAllowed = false;
 
+type ConsentChangeListener = (granted: boolean) => void;
+const consentChangeListeners = new Set<ConsentChangeListener>();
+
+/**
+ * Subscribe to the verified consent state. Fires after a grant, a revoke, a
+ * denial or a cross-tab storage change has been re-verified, so a running node
+ * can stop executing the moment consent is withdrawn.
+ */
+export function onConsentChange(listener: ConsentChangeListener): () => void {
+  consentChangeListeners.add(listener);
+  return () => consentChangeListeners.delete(listener);
+}
+
+function notifyConsentChange(): void {
+  const granted = getConsentState() === 'granted';
+  for (const listener of consentChangeListeners) {
+    try {
+      listener(granted);
+    } catch {
+      // A listener must never break consent bookkeeping.
+    }
+  }
+}
+
 function defaultOrigin(): string {
   try {
     const origin = globalThis.location?.origin;
@@ -587,6 +611,7 @@ export const saveConsent = (): void => {
     return;
   }
   const record = startGrant(authorization);
+  notifyConsentChange();
   void sealActiveGrant(record);
 };
 
@@ -603,6 +628,7 @@ export const grantConsent = async (options?: { ttlMs?: number }): Promise<Consen
     return getConsentState();
   }
   const record = startGrant(authorization, options?.ttlMs);
+  notifyConsentChange();
   await sealActiveGrant(record);
   return getConsentState();
 };
@@ -641,6 +667,7 @@ export const saveDenial = (): void => {
   pendingSeal = false;
   stateEpoch += 1;
   safeSet(DENIAL_KEY, 'true');
+  notifyConsentChange();
 };
 
 /**
@@ -659,6 +686,7 @@ export const clearConsent = (): void => {
   initGeneration += 1;
   stateEpoch += 1;
   initPromise = null;
+  notifyConsentChange();
   void withTimeout(keyStore.clear(), undefined, KEY_STORE_TIMEOUT_MS);
 };
 
@@ -702,7 +730,7 @@ try {
     globalThis.addEventListener('storage', (event: StorageEvent) => {
       if (event.key !== null && event.key !== RECORD_KEY && event.key !== DENIAL_KEY) return;
       stateEpoch += 1;
-      void refreshConsentFromStorage();
+      void refreshConsentFromStorage().finally(notifyConsentChange);
     });
   }
 } catch {

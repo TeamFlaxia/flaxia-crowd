@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { initFlaxiaNode } from '../SignalingClient';
-import { __consentTestHooks } from '../../consent/storage';
+import { __consentTestHooks, clearConsent } from '../../consent/storage';
 import { setFlaxiaNodeHostManagedConsent } from '../../index';
 
 // Resource telemetry includes a GPU probe; keep signaling tests deterministic.
@@ -641,6 +641,35 @@ describe('SignalingClient', () => {
     expect(controller.getConsentState()).toBe('denied');
     expect(controller.isRunning()).toBe(false);
     expect(localStorage.getItem('flaxia_consent_granted')).toBeNull();
+  });
+
+  it('refuses to preload a model after consent is revoked', async () => {
+    class MockWorker {
+      terminate = vi.fn();
+      postMessage = vi.fn();
+      addEventListener = vi.fn();
+      removeEventListener = vi.fn();
+      onerror = null;
+      onmessageerror = null;
+    }
+    (globalThis as any).Worker = MockWorker as any;
+    globalThis.WebSocket = vi.fn() as any;
+    mockFetchToken();
+    seedGrantedConsent();
+
+    const controller = initFlaxiaNode({
+      orchestratorUrl: 'https://flaxia.app',
+      siteId: 'test-site',
+      consent: { brandName: 'Test', position: 'bottom-right' },
+    });
+    await flush();
+    await flush();
+
+    clearConsent();
+    expect(controller.getConsentState()).not.toBe('granted');
+    await expect(
+      controller.preloadAiModel!({ task: 'theia-inference', model: 'base' }),
+    ).rejects.toThrow(/consent/i);
   });
 
   it('does not open a socket if consent is revoked while token registration is pending', async () => {

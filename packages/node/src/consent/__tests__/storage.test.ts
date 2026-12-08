@@ -9,6 +9,7 @@ import {
   hasDenial,
   initConsentIntegrity,
   markUserGestureConsent,
+  onConsentChange,
   safeLocalStorageGet,
   saveConsent,
   saveDenial,
@@ -63,6 +64,18 @@ describe('consent/storage', () => {
     await grantConsent();
     expect(hasConsent()).toBe(true);
     expect(getConsentState()).toBe('granted');
+  });
+
+  it('notifies subscribers on grant and revoke so a running node can stop', () => {
+    const states: boolean[] = [];
+    const unsubscribe = onConsentChange((granted) => states.push(granted));
+    markUserGestureConsent();
+    saveConsent();
+    clearConsent();
+    unsubscribe();
+    markUserGestureConsent();
+    saveConsent();
+    expect(states).toEqual([true, false]);
   });
 
   it('should not throw and treats as no-consent when localStorage is blocked', () => {

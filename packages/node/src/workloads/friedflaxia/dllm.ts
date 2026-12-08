@@ -1,4 +1,5 @@
 import type { NodeModelCacheSnapshot } from '@flaxia/sdk';
+import { getConsentState } from '../../consent/storage';
 import { FRIEDFLAXIA_DLLM, downloadPinnedModel } from './model-registry';
 import { initFriedFlaxiaWasm } from '../../vendor/friedflaxia/init';
 import type { DllmModel, DllmSessionHandle } from '../../vendor/friedflaxia/types';
@@ -289,8 +290,15 @@ export function releaseDllmSessions(): void {
   dllmSessions.clear();
 }
 
-/** Warm the pinned base dLLM. Safe to call after consent, before any task. */
+/**
+ * Warm the pinned base dLLM. This downloads and builds a 342 MB model, so it
+ * requires the same Crowd consent as any other node work: a host script must
+ * not be able to make the device do it before the visitor opted in.
+ */
 export async function preloadDllmBase(): Promise<void> {
+  if (getConsentState() !== 'granted') {
+    throw new Error('Crowd consent is not granted');
+  }
   await loadFriedFlaxiaDllm();
 }
 

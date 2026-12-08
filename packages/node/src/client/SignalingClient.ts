@@ -3,6 +3,7 @@ import {
   clearConsent as clearPersistedConsent,
   getConsentState,
   hasConsent,
+  onConsentChange,
   saveConsent,
   saveDenial,
   safeLocalStorageGet,
@@ -34,6 +35,11 @@ import { OndeviceUnavailableError } from '@flaxia/sdk';
 
 const log = (...args: unknown[]) => console.log('[flaxia-node]', ...args);
 const logError = (...args: unknown[]) => console.error('[flaxia-node]', ...args);
+
+/** Inbound signaling frame ceiling before JSON parsing. */
+const MAX_SIGNAL_MESSAGE_CHARS = 32 * 1024 * 1024;
+/** Ceiling for a coordinator-supplied task timeout (the worker allows 1h). */
+const MAX_TASK_TIMEOUT_MS = 60 * 60 * 1000;
 
 function validatedHttpsOrigins(origins?: readonly string[]): string[] {
   const valid = new Set<string>();
@@ -119,6 +125,7 @@ class SignalingClient {
    * which also rotates the token and keeps the server-issued node id current.
    */
   private cachedToken: NodeToken | null = null;
+  private consentCleanup: (() => void) | null = null;
 
   constructor(
     private config: NodeConfig,
@@ -135,6 +142,7 @@ class SignalingClient {
       return;
     }
     log(`connect nodeId=${this.nodeId}`);
+    this.watchConsent();
 
     if (this.ws) {
       const old = this.ws;
@@ -186,6 +194,14 @@ class SignalingClient {
       // letting an unexpected payload reach task handling.
       if (typeof event.data !== 'string') return;
 
+      // A malicious or compromised coordinator must not make the page parse
+      // an unbounded frame: the largest legitimate task is bounded by the
+      // worker's payload limit plus JSON overhead.
+      if (event.data.length > MAX_SIGNAL_MESSAGE_CHARS) {
+        logError(`dropping oversized signal frame chars=${event.data.length}`);
+        return;
+      }
+
       let data: Record<string, unknown>;
       try {
         data = JSON.parse(event.data as string);
@@ -199,8 +215,19 @@ class SignalingClient {
       }
       if (data.type === 'task') {
         const msg = data as unknown as TaskMessage;
+        if (typeof msg.taskId !== 'string' || !msg.taskId || msg.taskId.length > 128 ||
+            typeof msg.workload !== 'string' || !msg.workload ||
+            typeof msg.payload !== 'object' || msg.payload === null) {
+          logError('dropping malformed task frame');
+          return;
+        }
         log(`task received taskId=${msg.taskId} workload=${msg.workload} timeoutMs=${msg.timeoutMs ?? 'default'}`);
-        if (typeof msg.attemptId === 'string') this.attempts.set(msg.taskId, msg.attemptId);
+        // Only record the attempt when this task is not already running: a
+        // duplicate delivery carries a NEW attempt id, and adopting it would
+        // let the old execution's result be accepted under the new attempt.
+        if (typeof msg.attemptId === 'string' && !this.inflightTasks.has(msg.taskId)) {
+          this.attempts.set(msg.taskId, msg.attemptId);
+        }
         // Captured before the runner clears the map in its `finally`, so a
         // failure can still be reported against the delivery it belongs to.
         const attemptId = msg.attemptId ?? this.attempts.get(msg.taskId);
@@ -266,10 +293,32 @@ class SignalingClient {
   private handleAbort(data: Record<string, unknown>) {
     const taskId = String(data.taskId ?? '');
     if (!taskId || !this.inflightTasks.has(taskId)) return;
+    // When the coordinator names the attempt, a late abort for an older
+    // delivery must not stop the current one.
+    const attemptId = typeof data.attemptId === 'string' ? data.attemptId : '';
+    if (attemptId && this.attempts.get(taskId) !== attemptId) return;
     const error =
       typeof data.error === 'string' && data.error ? data.error : 'aborted by the coordinator';
     if (this.workerPool.abort(taskId, error)) this.abortedTasks.add(taskId);
     log(`task abort received taskId=${taskId} error=${error}`);
+  }
+
+  /**
+   * Stop executing the moment consent is withdrawn (same tab, another tab, or
+   * expiry). Without this, a socket that is already open keeps running
+   * delivered tasks and an in-flight task keeps burning CPU until its own
+   * timeout, because consent was only checked when connecting.
+   */
+  private watchConsent() {
+    this.consentCleanup ??= onConsentChange((granted) => {
+      if (granted) return;
+      log('consent revoked; aborting tasks and closing the signal socket');
+      for (const taskId of [...this.inflightTasks]) {
+        if (this.workerPool.abort(taskId, 'consent revoked')) this.abortedTasks.add(taskId);
+      }
+      this.stopLightPreloader();
+      try { this.ws?.close(); } catch {}
+    });
   }
 
   private async sendHeartbeat(ws: WebSocket) {
@@ -310,6 +359,8 @@ class SignalingClient {
       this.ws?.close();
     } catch {}
     this.ws = null;
+    this.consentCleanup?.();
+    this.consentCleanup = null;
     try {
       delete (window as any)[INIT_FLAG];
     } catch {}
@@ -453,11 +504,22 @@ class SignalingClient {
     // A task is delivered at-least-once: if the coordinator restarts/redelivers
     // a task this node is still working on, don't execute it a second time.
     if (this.inflightTasks.has(data.taskId)) return;
+    // Consent is the gate for every execution, not just the connection: it can
+    // be withdrawn while this socket stays open.
+    if (getConsentState() !== 'granted') {
+      log('task ignored because consent is no longer granted');
+      return;
+    }
     this.inflightTasks.add(data.taskId);
     const startedAt = performance.now();
     const attemptId = data.attemptId ?? this.attempts.get(data.taskId);
     try {
-      const timeoutMs = data.timeoutMs ? data.timeoutMs + 30000 : undefined;
+      // The timeout is remote-controlled: only accept a finite positive
+      // number and never let it exceed the worker's one-hour task ceiling.
+      const requested = data.timeoutMs;
+      const timeoutMs = typeof requested === 'number' && Number.isFinite(requested) && requested > 0
+        ? Math.min(requested, MAX_TASK_TIMEOUT_MS) + 30_000
+        : undefined;
       const result = await this.workerPool.run(
         data.taskId,
         data.workload,
@@ -531,6 +593,10 @@ class SignalingClient {
 
   /** Warm a model in the worker (Light Inference idle preload). */
   async preloadAiModel(request: { task: string; model: string; dtype?: string; device?: string }): Promise<void> {
+    // Warming a model is still running a Crowd node.
+    if (getConsentState() !== 'granted') {
+      throw new OndeviceUnavailableError('Crowd consent is not granted', 'consent_not_granted');
+    }
     const id = `preload-${typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`}`;
     await this.workerPool.run(
       id,

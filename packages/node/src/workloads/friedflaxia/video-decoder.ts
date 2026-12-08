@@ -9,6 +9,8 @@
 import { DataStream, Endianness, createFile, type Sample } from 'mp4box';
 const DECODE_TIMEOUT_MS = 20_000;
 const MAX_VIDEO_FRAMES = 16;
+/** Pixel budget for one decoded frame (4K is ~8.3 MP); bounds canvas/bitmap memory. */
+const MAX_VIDEO_FRAME_PIXELS = 8 * 1024 * 1024;
 
 export interface DecodedVideo {
   frames: ImageBitmap[];
@@ -52,6 +54,12 @@ async function videoFrameBitmap(frame: any): Promise<ImageBitmap> {
   } catch {
     const width = frame.displayWidth || frame.codedWidth;
     const height = frame.displayHeight || frame.codedHeight;
+    // Dimensions come from the untrusted bitstream: never allocate a canvas
+    // for a frame above the pixel budget.
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0 ||
+        width * height > MAX_VIDEO_FRAME_PIXELS) {
+      throw new Error(`vector-embed: video frame ${width}x${height} exceeds the pixel limit`);
+    }
     const canvas = new OffscreenCanvas(width, height);
     const context = canvas.getContext('2d');
     if (!context) throw new Error('vector-embed: no 2d canvas context for video frame');
@@ -110,6 +118,13 @@ export async function decodeVideoFrames(bytes: Uint8Array): Promise<DecodedVideo
     duration = (track.duration || info.duration || 0) / timescale;
     width = track.video?.width ?? track.track_width ?? 0;
     height = track.video?.height ?? track.track_height ?? 0;
+    // The track header is attacker-controlled: reject absurd frame sizes
+    // before configuring the decoder or allocating any frame buffer.
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0 ||
+        width * height > MAX_VIDEO_FRAME_PIXELS) {
+      rejectSamples(new Error(`vector-embed: video frame ${width}x${height} exceeds the pixel limit`));
+      return;
+    }
     codec = track.codec;
     expectedSamples = track.nb_samples || Number.POSITIVE_INFINITY;
     description = codecDescription(file, track.id);

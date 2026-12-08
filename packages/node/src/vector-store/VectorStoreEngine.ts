@@ -315,12 +315,18 @@ export class VectorStoreEngine {
     const vectorRecords = await getAllRecords<VectorRecord>(this.db!, 'vectors');
     const nodeIdByDocId = new Map<string, number>();
     for (const rec of records) nodeIdByDocId.set(rec.docId, rec.nodeId);
+    const dimensions = this.hnsw!.dimensionsValue;
     for (const vecRecord of vectorRecords) {
       const nodeId = nodeIdByDocId.get(vecRecord.docId);
       if (nodeId === undefined) continue;
-      vectors.set(nodeId, vecRecord.vector instanceof Float32Array
-        ? vecRecord.vector
-        : new Float32Array(vecRecord.vector));
+      // IndexedDB is same-origin writable, so never size an allocation from
+      // the stored length: validate the shape before constructing anything.
+      const raw = vecRecord.vector as unknown;
+      const length = raw instanceof Float32Array ? raw.length : Array.isArray(raw) ? raw.length : -1;
+      if (!Number.isInteger(length) || length !== dimensions) {
+        throw new Error(`vector-store: persisted vector for ${vecRecord.docId} has an invalid shape`);
+      }
+      vectors.set(nodeId, raw instanceof Float32Array ? raw : new Float32Array(raw as number[]));
     }
     for (const rec of records) {
       nodeExports.push({
