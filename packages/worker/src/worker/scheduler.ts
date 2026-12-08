@@ -35,11 +35,11 @@ export interface RankedPlacement {
 }
 
 /**
- * Rank only eligible nodes. Node reports remain advisory: this function never
- * treats a claimed value as authorization or a hard memory guarantee.
+ * Total order over eligible candidates: negative when `a` must be preferred
+ * over `b`. The node id is the final tie-break, so the order is deterministic.
  */
-export function rankPlacementCandidates(candidates: PlacementCandidate[]): RankedPlacement[] {
-  const ranked = [...candidates].sort((a, b) =>
+export function comparePlacementCandidates(a: PlacementCandidate, b: PlacementCandidate): number {
+  return (
     warmthTier(b) - warmthTier(a) ||
     Number(a.needsHeartbeat === true) - Number(b.needsHeartbeat === true) ||
     Number(a.lowMemoryPenalty === true) - Number(b.lowMemoryPenalty === true) ||
@@ -48,13 +48,40 @@ export function rankPlacementCandidates(candidates: PlacementCandidate[]): Ranke
     a.assignedCount - b.assignedCount ||
     (a.cpuLoad ?? Number.POSITIVE_INFINITY) - (b.cpuLoad ?? Number.POSITIVE_INFINITY) ||
     a.connectedAt - b.connectedAt ||
-    a.nodeId.localeCompare(b.nodeId),
+    a.nodeId.localeCompare(b.nodeId)
   );
+}
+
+/**
+ * Rank only eligible nodes. Node reports remain advisory: this function never
+ * treats a claimed value as authorization or a hard memory guarantee.
+ */
+export function rankPlacementCandidates(candidates: PlacementCandidate[]): RankedPlacement[] {
+  const ranked = [...candidates].sort(comparePlacementCandidates);
 
   return ranked.map((candidate, index) => ({
     candidate,
     reason: placementReason(candidate, ranked[index + 1]),
   }));
+}
+
+/**
+ * Pick the winning candidate (with the same explanation as
+ * `rankPlacementCandidates(candidates)[0]`) in one pass instead of sorting
+ * every candidate for every task. Keeps the best and the runner-up.
+ */
+export function selectBestPlacementCandidate(candidates: PlacementCandidate[]): RankedPlacement | undefined {
+  let best: PlacementCandidate | undefined;
+  let runnerUp: PlacementCandidate | undefined;
+  for (const candidate of candidates) {
+    if (best === undefined || comparePlacementCandidates(candidate, best) < 0) {
+      runnerUp = best;
+      best = candidate;
+    } else if (runnerUp === undefined || comparePlacementCandidates(candidate, runnerUp) < 0) {
+      runnerUp = candidate;
+    }
+  }
+  return best === undefined ? undefined : { candidate: best, reason: placementReason(best, runnerUp) };
 }
 
 /** A fully warm cache beats a resident base, which beats a cold node. */

@@ -25,7 +25,7 @@ import {
 import { clampByteCapacity, createWebhookSignature, MAX_NODE_EXPERT_CAPABILITIES, validateCallbackUrl } from "../security";
 import { parseWarmModels } from "../crowd";
 import {
-  rankPlacementCandidates,
+  selectBestPlacementCandidate,
   reservationBlocksAllocation,
   reservationMatches,
   type NodeReservation,
@@ -86,6 +86,10 @@ export const MAX_SUBSCRIBERS_PER_TASK = 8;
 export const MAX_SUBSCRIBE_PER_MINUTE = 30;
 /** Pending tasks examined per scheduling pass (bounds DO work per invocation). */
 export const MAX_ASSIGN_PER_PASS = 32;
+/** Keys per batched storage `get` (Durable Object storage request limit). */
+const STORAGE_GET_BATCH = 128;
+/** Task records loaded per batch; bounds peak memory to ~32 MiB of payloads. */
+const TASK_LOAD_BATCH = 32;
 /** Serialized result ceiling; a larger payload is dropped, not settled. */
 export const MAX_RESULT_BYTES = 4 * 1024 * 1024;
 /** Progress token ceiling (#21) and per-task send rate. */
@@ -132,6 +136,40 @@ interface NodeRecord {
   reservation?: NodeReservation;
 }
 
+/**
+ * Task-independent snapshot of one idle node for a single scheduling pass.
+ * Built once so a pass never redoes the socket lookup or the report expiry
+ * math for every (task, node) pair.
+ */
+interface IdleNodeView {
+  id: string;
+  record: NodeRecord;
+  hasSocket: boolean;
+  cache?: NodeModelCacheSnapshot;
+  gpuCompletionMs: number | null;
+  cpuLoad: number | null;
+}
+
+/**
+ * Small projection of a pending task: enough to filter and rank it against
+ * nodes. The full record (payload up to 1 MiB) is deliberately not retained
+ * for the whole queue.
+ */
+interface PendingTaskView {
+  id: string;
+  tenantId: string;
+  workload: WorkloadType;
+  model?: string;
+  adapterId?: string;
+  wantDtype?: string;
+  wantBackend?: string;
+  cacheSensitive: boolean;
+  needsFileSources: boolean;
+  siteRestricted: boolean;
+  placementReason?: TaskRecord['placementReason'];
+  placementBlockers?: string[];
+}
+
 /** True for container tasks whose bytes are fetched from a scoped reference. */
 function taskNeedsFileSources(task: TaskRecord): boolean {
   const payload = task.payload;
@@ -142,6 +180,39 @@ function taskNeedsFileSources(task: TaskRecord): boolean {
       !Array.isArray(payload) &&
       'fileSources' in payload,
   );
+}
+
+/** Project a pending task onto the fields the scheduler needs. */
+function pendingTaskView(task: TaskRecord): PendingTaskView {
+  const payload = task.payload as {
+    model?: unknown;
+    expert?: unknown;
+    phase?: unknown;
+    options?: { dtype?: unknown; device?: unknown };
+  } | null;
+  const { modelId: model, adapterId } = resolveWarmTarget(task.workload, payload?.model, payload?.expert);
+  const wantDtype = typeof payload?.options?.dtype === "string" ? payload.options.dtype : undefined;
+  const wantBackend = typeof payload?.options?.device === "string" ? payload.options.device : undefined;
+  // Only tasks whose exact cache identity matters need a freshly reported
+  // snapshot. A base `theia-inference` generate loads its own dLLM and must
+  // not be held back just because a reconnecting node has not ponged yet.
+  const baseTheiaGenerate = task.workload === 'theia-inference' &&
+    adapterId === undefined && payload?.phase !== 'denoise' &&
+    wantDtype === undefined && wantBackend === undefined;
+  return {
+    id: task.id,
+    tenantId: task.tenantId,
+    workload: task.workload,
+    model,
+    adapterId,
+    wantDtype,
+    wantBackend,
+    cacheSensitive: !baseTheiaGenerate,
+    needsFileSources: taskNeedsFileSources(task),
+    siteRestricted: !!task.allowedSites?.length,
+    placementReason: task.placementReason,
+    placementBlockers: task.placementBlockers,
+  };
 }
 
 /**
@@ -1075,16 +1146,28 @@ export class Coordinator extends DurableObject<Env> {
    * on the task (visible via GET /crowd/tasks/:id) and aggregated per tenant in
    * /crowd/queue/stats, so a stalled queue no longer looks like a flaky miss.
    */
-  private async recordNoCandidate(task: TaskRecord, reason: string) {
+  /**
+   * Record why a pending task could not be placed. The projection carries the
+   * previous outcome, so the task record is only re-read and rewritten when the
+   * reason actually changed (steady state: no I/O).
+   */
+  private async recordNoCandidateById(taskId: string, view: PendingTaskView | undefined, reason: string) {
     const blockers = reason.split(",");
-    const reasonChanged = task.placementReason !== 'no-eligible-candidate' ||
-      JSON.stringify(task.placementBlockers ?? []) !== JSON.stringify(blockers);
-    if (reasonChanged) {
-      task.placementReason = 'no-eligible-candidate';
-      task.placementBlockers = blockers;
-      await this.ctx.storage.put(this.taskKey(task.tenantId, task.id), task);
-    }
-    const stats = await this.readTenantQueueCounters(task.tenantId);
+    const reasonChanged = view?.placementReason !== 'no-eligible-candidate' ||
+      JSON.stringify(view?.placementBlockers ?? []) !== JSON.stringify(blockers);
+    if (!reasonChanged) return;
+    const tenantId = view?.tenantId ?? await this.ctx.storage.get<string>(`taskindex:${taskId}`);
+    if (!tenantId) return;
+    const task = await this.ctx.storage.get<TaskRecord>(this.taskKey(tenantId, taskId));
+    if (!task) return;
+    task.placementReason = 'no-eligible-candidate';
+    task.placementBlockers = blockers;
+    await this.ctx.storage.put(this.taskKey(tenantId, taskId), task);
+  }
+
+  /** Count one stalled placement window per tenant, not per pending task. */
+  private async recordNoCandidateStats(tenantId: string, reason: string) {
+    const stats = await this.readTenantQueueCounters(tenantId);
     // A short retry alarm can run several passes in a row; count one stalled
     // window, not every identical pass.
     if (stats.lastNoCandidateReason === reason && stats.lastNoCandidateAt !== null &&
@@ -1093,7 +1176,7 @@ export class Coordinator extends DurableObject<Env> {
     stats.lastNoCandidateReason = reason;
     stats.lastNoCandidateAt = Date.now();
     stats.updatedAt = Date.now();
-    await this.ctx.storage.put(`queue:stats:${task.tenantId}`, stats);
+    await this.ctx.storage.put(`queue:stats:${tenantId}`, stats);
   }
 
   private async completeTask(taskId: string, result: unknown, nodeId: string, attemptId: string) {
@@ -1342,25 +1425,40 @@ export class Coordinator extends DurableObject<Env> {
     const pendingIds = await this.getPending();
     if (pendingIds.length === 0) return;
 
-    const idleNodes = await this.getIdleNodes();
-    if (idleNodes.length === 0) return;
+    const idleIds = await this.getIdleNodes();
+    if (idleIds.length === 0) return;
 
-    // Load candidate nodes once. The queue has a hard 500-task cap, and the
-    // scheduler limits actual assignment attempts to MAX_ASSIGN_PER_PASS.
+    const now = Date.now();
+
+    // Load every idle node in batched gets and snapshot the task-independent
+    // parts once: the socket lookup is per node, not per (task, node) pair,
+    // and the cache/report expiry math does not depend on the task.
+    const nodeRecords = await this.getMany<NodeRecord>(idleIds.map((id) => `node:${id}`));
     const nodes = new Map<string, NodeRecord>();
-    for (const id of idleNodes) {
-      const node = await this.ctx.storage.get<NodeRecord>(`node:${id}`);
-      if (node) nodes.set(id, node);
+    const idleNodes: IdleNodeView[] = [];
+    for (const id of idleIds) {
+      const record = nodeRecords.get(`node:${id}`);
+      if (!record) continue;
+      nodes.set(id, record);
+      idleNodes.push(this.snapshotIdleNode(id, record, now));
     }
-    let remainingIdle = idleNodes.filter(id => nodes.has(id));
-    // Load only the fields needed to order the queue. Materializing every full
-    // task record (payloads up to MAX_PAYLOAD_SIZE) on each scheduling pass
-    // could exhaust the DO's memory when the queue is full; full records are
-    // loaded one at a time only for the tasks that are actually assigned.
+
+    // Resolve each pending task's tenant in one batched get, then load bodies
+    // in bounded batches (payloads can be 1 MiB each) and keep only a small
+    // projection. The full record is read again only for tasks we assign.
+    const tenantByTask = await this.getMany<string>(pendingIds.map((id) => `taskindex:${id}`));
+    const views = new Map<string, PendingTaskView>();
     const summaries: PendingTaskSummary[] = [];
-    for (const id of pendingIds) {
-      const task = await this.getTask(id);
-      if (task?.status === "pending") {
+    for (let offset = 0; offset < pendingIds.length; offset += TASK_LOAD_BATCH) {
+      const keys: string[] = [];
+      for (const id of pendingIds.slice(offset, offset + TASK_LOAD_BATCH)) {
+        const tenantId = tenantByTask.get(`taskindex:${id}`);
+        if (typeof tenantId === "string") keys.push(this.taskKey(tenantId, id));
+      }
+      const records = await this.getMany<TaskRecord>(keys);
+      for (const [key, task] of records) {
+        if (!task || task.status !== "pending" || this.taskKey(task.tenantId, task.id) !== key) continue;
+        views.set(task.id, pendingTaskView(task));
         summaries.push({
           id: task.id,
           tenantId: task.tenantId,
@@ -1369,112 +1467,101 @@ export class Coordinator extends DurableObject<Env> {
         });
       }
     }
+
     const queueOrder = orderPendingTasks(
       summaries,
-      Date.now(),
+      now,
       parseTenantSchedulingWeights(this.env.TENANT_SCHEDULING_WEIGHTS),
       await this.ctx.storage.get<string>("queue:tenantCursor") ?? null,
       await this.ctx.storage.get<number>("queue:tenantServed") ?? 0,
     );
     const orderedIds = queueOrder.ordered.map((task) => task.id);
-    if (!remainingIdle.length && orderedIds.length) {
-      // No node at all is also an explicit placement outcome. Record it on the
-      // highest-priority pending task so operators can see why the queue stalled.
-      const first = await this.getTask(orderedIds[0]);
-      if (first) await this.recordNoCandidate(first, "no-idle-node");
+
+    if (idleNodes.length === 0) {
+      // The idle index named nodes that no longer exist: record the explicit
+      // placement outcome on the highest-priority task, as before.
+      if (orderedIds.length) {
+        await this.recordNoCandidateById(orderedIds[0], views.get(orderedIds[0]), "no-idle-node");
+      }
+      return;
     }
+
+    // Group the pool by workload capability: a task only ever competes for
+    // nodes that can run it, instead of scanning the whole pool.
+    const byCapability = new Map<WorkloadType, IdleNodeView[]>();
+    for (const node of idleNodes) {
+      for (const capability of node.record.capabilities) {
+        const bucket = byCapability.get(capability);
+        if (bucket) bucket.push(node);
+        else byCapability.set(capability, [node]);
+      }
+    }
+
     let assignments = 0;
     let servedCursor: { tenantId: string; served: number } | undefined;
     let remainingPending = pendingIds.slice();
+    const remainingIdle = new Set(idleNodes.map((node) => node.id));
+    // One stats row per tenant instead of one read+write per stalled task.
+    const noCandidateStats = new Map<string, string>();
 
     for (const taskId of orderedIds) {
-      if (assignments >= MAX_ASSIGN_PER_PASS || !remainingIdle.length) break;
-      const task = await this.getTask(taskId);
-      if (!task || task.status !== "pending") continue;
-      const payload = task.payload as {
-        model?: unknown;
-        expert?: unknown;
-        phase?: unknown;
-        options?: { dtype?: unknown; device?: unknown };
-      } | null;
-      const { modelId: model, adapterId } = resolveWarmTarget(task.workload, payload?.model, payload?.expert);
-      const wantDtype = typeof payload?.options?.dtype === "string" ? payload.options.dtype : undefined;
-      const wantBackend = typeof payload?.options?.device === "string" ? payload.options.device : undefined;
-      // Only tasks whose exact cache identity matters need a freshly reported
-      // snapshot. A base `theia-inference` generate loads its own dLLM and must
-      // not be held back just because a reconnecting node has not ponged yet.
-      // Other workloads keep the stricter wait-for-first-heartbeat rule.
-      const baseTheiaGenerate = task.workload === 'theia-inference' &&
-        adapterId === undefined && payload?.phase !== 'denoise' &&
-        wantDtype === undefined && wantBackend === undefined;
-      const cacheSensitive = !baseTheiaGenerate;
+      if (assignments >= MAX_ASSIGN_PER_PASS || remainingIdle.size === 0) break;
+      const view = views.get(taskId);
+      if (!view) continue;
       const blockers = new Set<string>();
-
       const candidates: PlacementCandidate[] = [];
 
-      for (const nodeId of remainingIdle) {
-        const node = nodes.get(nodeId);
-        if (!node || node.status !== "idle") { blockers.add("node-not-idle"); continue; }
-        if (reservationBlocksAllocation(node.reservation, Date.now())) { blockers.add("node-reserved"); continue; }
-        if (taskNeedsFileSources(task) && !node.fileSources) { blockers.add("file-sources"); continue; }
-        if (!node.capabilities.includes(task.workload as WorkloadType)) { blockers.add("capability-mismatch"); continue; }
+      for (const idle of byCapability.get(view.workload) ?? []) {
+        if (!remainingIdle.has(idle.id)) continue;
+        const node = idle.record;
+        if (node.status !== "idle") { blockers.add("node-not-idle"); continue; }
+        if (reservationBlocksAllocation(node.reservation, now)) { blockers.add("node-reserved"); continue; }
+        if (view.needsFileSources && !node.fileSources) { blockers.add("file-sources"); continue; }
+        // The bucket already guarantees the workload capability.
         // A LoRA expert is an opt-in capability: never send an expert task to
         // a node that did not register that exact adapter. Tasks without an
         // expert keep the old, capability-only routing.
-        if (adapterId !== undefined && !node.expertCapabilities?.includes(theiaExpertCapability(adapterId))) {
+        if (view.adapterId !== undefined && !node.expertCapabilities?.includes(theiaExpertCapability(view.adapterId))) {
           blockers.add("expert-capability-mismatch");
           continue;
         }
         // There is no verified node-site proof yet. Do not treat a signed but
         // self-asserted `siteId` as authentication for a site's allow-list.
-        if (task.allowedSites?.length) { blockers.add("site-restricted"); continue; }
-        const sockets = this.ctx.getWebSockets(nodeId);
-        if (sockets.length === 0) { blockers.add("no-socket"); continue; }
-
-        const now = Date.now();
-        const cache = node.modelCache && isNodeModelCacheSnapshot(node.modelCache, now) ? node.modelCache : undefined;
+        if (view.siteRestricted) { blockers.add("site-restricted"); continue; }
+        if (!idle.hasSocket) { blockers.add("no-socket"); continue; }
         // A reconnecting node's saved snapshots are hints until its first pong,
         // but only for tasks that actually depend on a cached model identity.
-        if (node.awaitingPong && cacheSensitive) { blockers.add("awaiting-pong"); continue; }
+        if (node.awaitingPong && view.cacheSensitive) { blockers.add("awaiting-pong"); continue; }
+
+        const cache = idle.cache;
         // A resident base model proves this node can commit the heavy weights,
         // even if its registration-time low-memory claim was stale or missing.
-        const residentBase = !!model && !!cache?.entries.some((entry) =>
-          cacheEntryMatches(entry, model, undefined, undefined, undefined));
-        if (node.lowMemory && HEAVY_WORKLOADS.has(task.workload) && !residentBase) {
+        const residentBase = !!view.model && !!cache?.entries.some((entry) =>
+          cacheEntryMatches(entry, view.model!, undefined, undefined, undefined));
+        if (node.lowMemory && HEAVY_WORKLOADS.has(view.workload) && !residentBase) {
           blockers.add("low-memory");
           continue;
         }
 
-        const report = node.resources;
-        const gpuMetric = report?.gpu.computeCompletionMs;
-        const gpuCompletionMs = report && report.expiresAt > now && report.gpu.expiresAt > now &&
-          gpuMetric?.source === "measured" && gpuMetric.expiresAt > now && gpuMetric.value !== null
-          ? gpuMetric.value
-          : null;
-        const cpuMetric = report?.cpuLoad;
-        const cpuLoad = report && report.expiresAt > now && cpuMetric?.source === "measured" &&
-          cpuMetric.expiresAt > now && cpuMetric.value !== null
-          ? cpuMetric.value
-          : now - node.lastPongAt <= STALE_NODE_MS ? loadBucket(node.cpuLoad) : null;
         // The resident base and each LoRA adapter are distinct cache entries:
         // an expert task needs its own adapter, every other task the bare base.
-        const warmModel = !!model && !!cache?.entries.some((entry) =>
-          cacheEntryMatches(entry, model, adapterId, wantDtype, wantBackend));
+        const warmModel = !!view.model && !!cache?.entries.some((entry) =>
+          cacheEntryMatches(entry, view.model!, view.adapterId, view.wantDtype, view.wantBackend));
         // Legacy layer ranges describe the base only. A resident base cannot
         // make an expert task fully warm (the adapter still needs loading), but
         // it still beats a cold node. Conversely, an adapter entry never makes
         // an expert-less task base-warm.
-        const warmBase = !!model && adapterId !== undefined && !warmModel && (
-          !!node.warmModels?.some((entry) => entry.modelId === model) ||
-          !!cache?.entries.some((entry) => cacheEntryMatches(entry, model, undefined, wantDtype, wantBackend))
+        const warmBase = !!view.model && view.adapterId !== undefined && !warmModel && (
+          !!node.warmModels?.some((entry) => entry.modelId === view.model) ||
+          !!cache?.entries.some((entry) => cacheEntryMatches(entry, view.model!, undefined, view.wantDtype, view.wantBackend))
         );
         candidates.push({
-          nodeId,
+          nodeId: idle.id,
           warmModel,
           warmBase,
-          gpuCompletionMs,
+          gpuCompletionMs: idle.gpuCompletionMs,
           capacityBytes: clampByteCapacity(node.wasmMemoryBytes) ?? null,
-          cpuLoad,
+          cpuLoad: idle.cpuLoad,
           assignedCount: node.assignedCount ?? 0,
           connectedAt: node.connectedAt,
           // Prefer nodes with a fresh snapshot, but never exclude a capable
@@ -1484,14 +1571,20 @@ export class Coordinator extends DurableObject<Env> {
         });
       }
 
-      const selected = rankPlacementCandidates(candidates)[0];
-      const chosenNode = selected?.candidate.nodeId ?? null;
+      // One linear scan instead of sorting every candidate for every task.
+      const selected = selectBestPlacementCandidate(candidates);
 
-      if (!chosenNode) {
+      if (!selected) {
         const reason = blockers.size ? [...blockers].sort().join(",") : "no-idle-node";
-        await this.recordNoCandidate(task, reason);
+        if (!noCandidateStats.has(view.tenantId)) noCandidateStats.set(view.tenantId, reason);
+        await this.recordNoCandidateById(taskId, view, reason);
         continue;
       }
+      const chosenNode = selected.candidate.nodeId;
+
+      // Re-read the full record only for the task that is actually assigned.
+      const task = await this.getTask(taskId, view.tenantId);
+      if (!task || task.status !== "pending") continue;
       assignments++;
       servedCursor = queueOrder.cursorAfter[taskId];
       task.placementReason = selected.reason as TaskRecord['placementReason'];
@@ -1531,8 +1624,7 @@ export class Coordinator extends DurableObject<Env> {
         await this.ctx.storage.put(`node:${chosenNode}`, node);
       }
 
-      remainingIdle = remainingIdle.filter(id => id !== chosenNode);
-      await this.ctx.storage.put("nodes:idle", remainingIdle);
+      remainingIdle.delete(chosenNode);
 
       const sent = await this.deliverTask(task, undefined, generation);
 
@@ -1541,6 +1633,14 @@ export class Coordinator extends DurableObject<Env> {
       if (!sent) {
         await this.failTask(taskId, "Failed to deliver task to node");
       }
+    }
+
+    // The idle index only needs one write per pass; node records were already
+    // flipped to busy above, so a concurrent pass cannot double-assign.
+    await this.ctx.storage.put("nodes:idle", idleNodes.filter((node) => remainingIdle.has(node.id)).map((node) => node.id));
+
+    for (const [tenantId, reason] of noCandidateStats) {
+      await this.recordNoCandidateStats(tenantId, reason);
     }
 
     if (servedCursor) {
@@ -1680,6 +1780,44 @@ export class Coordinator extends DurableObject<Env> {
   }
 
   // --- Helpers ---
+
+  /** Batched `storage.get` over many keys, chunked to the platform limit. */
+  private async getMany<T>(keys: string[]): Promise<Map<string, T>> {
+    const found = new Map<string, T>();
+    for (let offset = 0; offset < keys.length; offset += STORAGE_GET_BATCH) {
+      const chunk = keys.slice(offset, offset + STORAGE_GET_BATCH);
+      if (chunk.length === 0) continue;
+      const entries = await this.ctx.storage.get<T>(chunk);
+      for (const [key, value] of entries) found.set(key, value);
+    }
+    return found;
+  }
+
+  /** Capture the task-independent parts of an idle node once per pass. */
+  private snapshotIdleNode(id: string, record: NodeRecord, now: number): IdleNodeView {
+    const cache = record.modelCache && isNodeModelCacheSnapshot(record.modelCache, now)
+      ? record.modelCache
+      : undefined;
+    const report = record.resources;
+    const gpuMetric = report?.gpu.computeCompletionMs;
+    const gpuCompletionMs = report && report.expiresAt > now && report.gpu.expiresAt > now &&
+      gpuMetric?.source === "measured" && gpuMetric.expiresAt > now && gpuMetric.value !== null
+      ? gpuMetric.value
+      : null;
+    const cpuMetric = report?.cpuLoad;
+    const cpuLoad = report && report.expiresAt > now && cpuMetric?.source === "measured" &&
+      cpuMetric.expiresAt > now && cpuMetric.value !== null
+      ? cpuMetric.value
+      : now - record.lastPongAt <= STALE_NODE_MS ? loadBucket(record.cpuLoad) : null;
+    return {
+      id,
+      record,
+      hasSocket: this.ctx.getWebSockets(id).length > 0,
+      cache,
+      gpuCompletionMs,
+      cpuLoad,
+    };
+  }
 
   private taskKey(tenantId: string, taskId: string): string {
     return `task:${tenantId}:${taskId}`;

@@ -954,6 +954,50 @@ describe('Coordinator', () => {
 
   // --- #6: queue and fan-out DoS bounds ---
 
+  it('loads a full queue and node pool with a bounded number of storage gets', async () => {
+    stub = newStub();
+    const now = Date.now();
+    const tasks = Array.from({ length: 100 }, () => makeTask({
+      status: 'pending',
+      // Seed the outcome the pass will record, so no per-task read/write is needed.
+      placementReason: 'no-eligible-candidate',
+      placementBlockers: ['no-socket'],
+    }));
+    await withStorage(async (storage) => {
+      await seedTasks(storage, tasks);
+      for (let i = 0; i < 50; i++) {
+        await storage.put(`node:node-${i}`, {
+          id: `node-${i}`, status: 'idle', capabilities: ['ai-inference'], cpuLoad: 0,
+          connectedAt: 1, lastPongAt: now, assignedCount: 0,
+        });
+      }
+      await storage.put('queue:pending', tasks.map(t => t.id));
+      await storage.put('queue:processing', []);
+      await storage.put('nodes:idle', Array.from({ length: 50 }, (_, i) => `node-${i}`));
+    });
+
+    await runInDurableObject(stub, async (instance) => {
+      const storage = (instance as any).ctx.storage;
+      const originalGet = storage.get;
+      let gets = 0;
+      storage.get = function (...args: unknown[]) {
+        gets++;
+        return originalGet.apply(this, args);
+      };
+      try {
+        (instance as any).pendingCache = null;
+        (instance as any).processingCache = null;
+        await (instance as any).tryAssignAll();
+      } finally {
+        storage.get = originalGet;
+      }
+      // Batched loads only: queue, idle index, node records, tenant index, task
+      // bodies, fair-queue cursor, served counter and one stats row. The old
+      // scan did one get per node plus two per task (~450 here).
+      expect(gets).toBeLessThanOrEqual(20);
+    });
+  });
+
   it('rejects an enqueue once the global pending cap is reached', async () => {
     stub = newStub();
     await withStorage(async (storage) => {
