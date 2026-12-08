@@ -1,4 +1,5 @@
-import { Hono } from 'hono'
+import { Hono, type MiddlewareHandler } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import { originMatchesPattern } from '../origin'
 import type { Env } from '../index'
 import type { TaskRecord, WarmModelRange, WorkloadType } from '@flaxia/sdk'
@@ -91,7 +92,9 @@ function isSafeId(value: unknown): value is string {
 
 function originAllowed(origin: string, env: Env): boolean {
   const allowed = (env.CORS_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean)
-  if (allowed.length === 0) return true
+  // Fail closed: an unset allow-list must not silently accept every browser
+  // origin. Non-browser clients send no Origin and are unaffected.
+  if (allowed.length === 0) return false
   return allowed.some(pattern => originMatchesPattern(origin, pattern))
 }
 
@@ -127,6 +130,22 @@ function validatePayloadSize(env: Env, body: string): boolean {
   const maxStr = env.MAX_PAYLOAD_SIZE || '1048576'
   const max = parseInt(maxStr, 10) || 1048576
   return new TextEncoder().encode(body).byteLength <= max
+}
+
+/**
+ * Enforce MAX_PAYLOAD_SIZE while the body is being read, before it is
+ * buffered. `await c.req.text()` would otherwise materialize an arbitrarily
+ * large body (the Workers request limit is ~100 MB) in memory first, so the
+ * post-parse check bounded nothing.
+ */
+function payloadLimit(): MiddlewareHandler<{ Bindings: Env }> {
+  return async (c, next) => {
+    const max = parseInt(c.env.MAX_PAYLOAD_SIZE || '1048576', 10) || 1048576
+    return bodyLimit({
+      maxSize: max,
+      onError: () => c.json({ error: 'Payload too large' }, 413),
+    })(c, next)
+  }
 }
 
 /** Validate a node's warm model layer ranges; drops malformed entries. */
@@ -462,7 +481,21 @@ function upgradeResponse(resp: Response, protocol: string): Response {
 
 // --- Node registration & signaling ---
 
-app.post('/nodes/register', async (c) => {
+app.post('/nodes/register', payloadLimit(), async (c) => {
+  // Browser pages always send Origin on POST: reject disallowed ones before
+  // doing any work, so a page on an attacker site cannot even reach the
+  // (still anonymous) token minting path. Origin-less clients (curl, SDKs)
+  // remain accepted, matching the /signal posture.
+  if (!checkOrigin(c)) return c.json({ error: 'Origin not allowed' }, 403)
+
+  // Rate limit before reading the body: the endpoint is anonymous, so even a
+  // malformed or oversized body must consume the same tight per-IP budget.
+  const rateStub = getCoordinator(c)
+  const rateResponse = await rateStub.fetch(new Request('http://internal/register-rate', {
+    headers: c.req.raw.headers,
+  }))
+  if (!rateResponse.ok) return c.json({ error: 'Rate limit exceeded' }, 429)
+
   // Bound the body before parsing: register is unauthenticated, so an
   // arbitrarily large JSON body must not be buffered by the Worker.
   const rawBody = await c.req.text()
@@ -540,14 +573,6 @@ app.post('/nodes/register', async (c) => {
   if (!c.env.NODE_TOKEN_SECRET) {
     return c.json({ error: 'Node token secret is not configured' }, 503)
   }
-
-  // Rate limit the unauthenticated register endpoint through the coordinator's
-  // storage-backed limiter (shared across isolates), before signing a token.
-  const rateStub = getCoordinator(c)
-  const rateResponse = await rateStub.fetch(new Request('http://internal/register-rate', {
-    headers: c.req.raw.headers,
-  }))
-  if (!rateResponse.ok) return c.json({ error: 'Rate limit exceeded' }, 429)
 
   // A `null`/undefined deviceMemory means a mobile WebView or unknown device.
   const deviceMemory = typeof body.deviceMemory === 'number' ? body.deviceMemory : null
@@ -733,7 +758,7 @@ app.post('/federated/aggregate', async (c) => {
 
 // --- Task submission & polling ---
 
-app.post('/tasks', async (c) => {
+app.post('/tasks', payloadLimit(), async (c) => {
   const auth = c.req.header('Authorization')
   const tenantId = await resolveCallerTenant(c.env, auth)
   if (!tenantId) return c.json({ error: 'Unauthorized' }, 401)

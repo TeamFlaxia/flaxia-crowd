@@ -39,8 +39,11 @@ new_sqlite_classes = ["Coordinator"]
 | `DB` | D1 (`flaxia-crowd-keys`) | 登録済み API キーの SHA-256 ハッシュとテナント ID |
 | `COORDINATOR` | Durable Object (`Coordinator`) | キュー、ノード状態、WebSocket、レート制限 |
 | `CORS_ORIGINS` | var | 許可オリジン（カンマ区切り、ワイルドカード可） |
-| `RATE_LIMIT_MAX` | var | IP あたりの 1 分間のリクエスト上限 |
-| `MAX_PAYLOAD_SIZE` | var | タスク取り込みのサイズ上限 |
+| `RATE_LIMIT_MAX` | var | IP あたりの 1 分間のリクエスト上限（汎用ルート、既定 100） |
+| `REGISTER_RATE_MAX` | 任意の var | 匿名ノード登録の 1 分間/IP 上限（既定 10） |
+| `MAX_NODES_PER_IP` | 任意の var | 同時接続ノード数の IP あたり上限（既定 5、IPv6 は /64 単位） |
+| `TASK_RETENTION_MS` | 任意の var | 終了タスクの保持期間（既定 24 時間） |
+| `MAX_PAYLOAD_SIZE` | var | タスク取り込みのサイズ上限（読み込み中に強制） |
 | `TENANT_SCHEDULING_WEIGHTS` | 任意の var | テナント別公平キューの重み (JSON) |
 | `WORKER_VERSION` / `WORKER_COMMIT_SHA` | 自動注入 | `scripts/deploy.mjs` がビルド情報として設定 |
 

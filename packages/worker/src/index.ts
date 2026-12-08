@@ -12,6 +12,12 @@ export interface Env {
   API_KEYS: string
   CORS_ORIGINS: string
   RATE_LIMIT_MAX: string
+  /** Per-minute register budget for the anonymous node route (default 10). */
+  REGISTER_RATE_MAX?: string
+  /** Cap on concurrently connected nodes per client IP (default 5). */
+  MAX_NODES_PER_IP?: string
+  /** How long settled task records stay readable before the sweep (default 24h). */
+  TASK_RETENTION_MS?: string
   MAX_PAYLOAD_SIZE: string
   /** Signs node registration tokens. */
   NODE_TOKEN_SECRET: string

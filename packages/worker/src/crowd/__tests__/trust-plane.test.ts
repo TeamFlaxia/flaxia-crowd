@@ -1,4 +1,4 @@
-/// <reference types="@cloudflare/vitest-pool-workers" />
+/// <reference types="@cloudflare/vitest-plugin/types" />
 /**
  * Trust-plane regression tests for the `/crowd` API boundary:
  *
@@ -49,12 +49,33 @@ async function getTask(apiKey: string, taskId: string, env: Env): Promise<Respon
   return crowdApp.request(`/tasks/${taskId}`, { headers: { Authorization: `Bearer ${apiKey}` } }, env);
 }
 
+let registerIpCounter = 0;
+
+/**
+ * Register a node from a unique client IP. The register route is rate limited
+ * per IP (10/min by default); functional tests must not share one bucket or
+ * the suite itself would be throttled.
+ */
 async function registerNode(env: Env, body: Record<string, unknown>): Promise<Response> {
-  return crowdApp.request('/nodes/register', jsonRequest(body, 'ignored'), env);
+  registerIpCounter++;
+  const init = jsonRequest(body, 'ignored');
+  return crowdApp.request('/nodes/register', {
+    ...init,
+    headers: { ...(init.headers as Record<string, string>), 'CF-Connecting-IP': `198.51.100.${registerIpCounter}` },
+  }, env);
 }
 
+let signalIpCounter = 0;
+
 function signalRequest(token: string | null, query = '', protocols?: string[]): RequestInit {
-  const headers: Record<string, string> = { Upgrade: 'websocket', Connection: 'Upgrade' };
+  const headers: Record<string, string> = {
+    Upgrade: 'websocket',
+    Connection: 'Upgrade',
+    // Each upgrade gets its own client IP: the per-IP live-node cap and the
+    // signaling rate limit must not throttle unrelated tests that share one
+    // long-lived coordinator in the non-isolated test worker.
+    'CF-Connecting-IP': `192.0.2.${++signalIpCounter}`,
+  };
   if (protocols) headers['Sec-WebSocket-Protocol'] = protocols.join(', ');
   return { headers };
 }
@@ -509,6 +530,43 @@ describe('#13 webhook signing fails closed', () => {
 });
 
 describe('register endpoint hardening', () => {
+  async function registerWithOrigin(origin?: string): Promise<Response> {
+    registerIpCounter++;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': `198.51.100.${registerIpCounter}`,
+    };
+    if (origin) headers.Origin = origin;
+    return crowdApp.request('/nodes/register', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ capabilities: ['ai-inference'] }),
+    }, makeEnv());
+  }
+
+  it('rejects a browser registration from a disallowed origin before minting a token', async () => {
+    expect((await registerWithOrigin('https://evil.example')).status).toBe(403);
+  });
+
+  it('accepts an allowed origin and an origin-less client', async () => {
+    expect((await registerWithOrigin('https://flaxia.app')).status).toBe(200);
+    expect((await registerWithOrigin(undefined)).status).toBe(200);
+  });
+
+  it('rejects every browser origin when no allow-list is configured', async () => {
+    registerIpCounter++;
+    const resp = await crowdApp.request('/nodes/register', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://flaxia.app',
+        'CF-Connecting-IP': `198.51.100.${registerIpCounter}`,
+      },
+      body: JSON.stringify({ capabilities: ['ai-inference'] }),
+    }, makeEnv({ CORS_ORIGINS: '' }));
+    expect(resp.status).toBe(403);
+  });
+
   it('rejects an oversized body before parsing', async () => {
     const env = makeEnv({ MAX_PAYLOAD_SIZE: '1024' });
     const resp = await registerNode(env, { capabilities: ['ai-inference'], siteId: 'x'.repeat(2048) });

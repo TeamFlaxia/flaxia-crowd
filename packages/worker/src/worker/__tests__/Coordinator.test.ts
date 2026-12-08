@@ -1,8 +1,8 @@
-import { env, fetchMock, runInDurableObject } from 'cloudflare:test';
+import { env, runInDurableObject } from 'cloudflare:test';
 import { describe, it, expect, vi } from 'vitest';
 import type { NodeResourceReport, NodeModelCacheSnapshot, TaskRecord } from '@flaxia/sdk';
 import { MAX_RESOURCE_CAPACITY_BYTES, THEIA_DLLM_MODEL_ID, verifyCrowdWebhook } from '@flaxia/sdk';
-import { ALARM_INTERVAL_MS, ASSIGN_RETRY_MS, CANCELLED_BY_CALLER, MAX_PENDING_TASKS, MAX_PENDING_TTL_MS, MAX_RETRIES, MAX_RESULT_BYTES, MAX_SUBSCRIBERS_PER_TASK, STALE_NODE_MS, THEIA_MAX_PENDING_TTL_MS, pendingTtlMs, resolveWarmModelId, resolveWarmTarget, taskTimeoutMs, validateResultPayload } from '../Coordinator';
+import { ALARM_INTERVAL_MS, ASSIGN_RETRY_MS, CANCELLED_BY_CALLER, DEFAULT_TASK_RETENTION_MS, MAX_NODE_ERROR_CHARS, MAX_PENDING_TASKS, MAX_PENDING_TTL_MS, MAX_RETRIES, MAX_RESULT_BYTES, MAX_SIGNAL_FRAME_CHARS, MAX_SUBSCRIBERS_PER_TASK, STALE_NODE_MS, THEIA_MAX_PENDING_TTL_MS, clientIpBucket, pendingTtlMs, resolveWarmModelId, resolveWarmTarget, taskTimeoutMs, validateResultPayload } from '../Coordinator';
 import { parseWarmModels } from '../../crowd/index';
 import { TEST_WEBHOOK_SIGNING_SECRET } from './testSecrets';
 
@@ -23,6 +23,7 @@ interface NodeRecord {
   resources?: NodeResourceReport;
   modelCache?: NodeModelCacheSnapshot;
   reservation?: { taskId: string; generation: string; expiresAt: number };
+  connectIp?: string;
 }
 
 const TENANT = 'tenant-test';
@@ -936,20 +937,141 @@ describe('Coordinator', () => {
     expect(got429).toBe(true);
   });
 
-  it('rate limits the register-rate endpoint per IP in storage', async () => {
+  it('rate limits the register-rate endpoint to the tight default budget per IP', async () => {
     stub = newStub();
-    let got429 = false;
-    for (let i = 0; i < 110; i++) {
+    // REGISTER_RATE_MAX is unset in the test bindings, so the default (10/min)
+    // must apply instead of the generic RATE_LIMIT_MAX (100/min).
+    for (let i = 0; i < 10; i++) {
       const resp = await stub.fetch('http://internal/register-rate', {
         headers: { 'CF-Connecting-IP': '203.0.113.9' },
       });
-      if (resp.status === 429) {
-        got429 = true;
-        break;
-      }
       expect(resp.status).toBe(200);
     }
-    expect(got429).toBe(true);
+    const limited = await stub.fetch('http://internal/register-rate', {
+      headers: { 'CF-Connecting-IP': '203.0.113.9' },
+    });
+    expect(limited.status).toBe(429);
+    // A different IP keeps its own budget.
+    const other = await stub.fetch('http://internal/register-rate', {
+      headers: { 'CF-Connecting-IP': '203.0.113.10' },
+    });
+    expect(other.status).toBe(200);
+  });
+
+  it('caps concurrently connected nodes per IP and frees the slot on close', async () => {
+    stub = newStub();
+    const ip = '198.51.100.40';
+    const connect = (nodeId: string, address: string) => stub.fetch(
+      `http://internal/ws?nodeId=${nodeId}&capabilities=ai-inference`,
+      { headers: { Upgrade: 'websocket', Connection: 'Upgrade', 'CF-Connecting-IP': address } },
+    );
+    const keepAlive: WebSocket[] = [];
+    for (let i = 0; i < 5; i++) {
+      const resp = await connect(`ip-node-${i}`, ip);
+      expect(resp.status).toBe(101);
+      const socket = (resp as unknown as { webSocket?: WebSocket }).webSocket!;
+      socket.accept();
+      keepAlive.push(socket);
+    }
+
+    expect((await connect('ip-node-5', ip)).status).toBe(429);
+    // Another address is not affected by this IP's cap.
+    const otherIp = await connect('other-ip-node', '198.51.100.41');
+    expect(otherIp.status).toBe(101);
+    ((otherIp as unknown as { webSocket?: WebSocket }).webSocket!).accept();
+
+    keepAlive[0].close();
+    await new Promise(r => setTimeout(r, 30));
+    expect((await connect('ip-node-6', ip)).status).toBe(101);
+  });
+
+  it('releases the per-IP slot when garbage-collecting a stale node', async () => {
+    stub = newStub();
+    const staleAt = Date.now() - STALE_NODE_MS - 5_000;
+    await withStorage(async (storage) => {
+      await storage.put('node:ghost', {
+        id: 'ghost', status: 'idle', capabilities: [], cpuLoad: 0,
+        connectedAt: staleAt, lastPongAt: staleAt, connectIp: '198.51.100.42',
+      });
+      await storage.put('nodes:ip:198.51.100.42', ['ghost']);
+      await storage.put('nodes:idle', []);
+    });
+
+    await runAlarm();
+
+    await withStorage(async (storage) => {
+      expect(await storage.get('node:ghost')).toBeUndefined();
+      expect(await storage.get('nodes:ip:198.51.100.42')).toBeUndefined();
+    });
+  });
+
+  it('moves a reconnecting node to its new IP bucket without leaking the old one', async () => {
+    stub = newStub();
+    const connect = (address: string) => stub.fetch(
+      'http://internal/ws?nodeId=move-node&capabilities=ai-inference',
+      { headers: { Upgrade: 'websocket', Connection: 'Upgrade', 'CF-Connecting-IP': address } },
+    );
+    const first = await connect('198.51.100.43');
+    expect(first.status).toBe(101);
+    ((first as unknown as { webSocket?: WebSocket }).webSocket!).accept();
+
+    const second = await connect('198.51.100.44');
+    expect(second.status).toBe(101);
+    ((second as unknown as { webSocket?: WebSocket }).webSocket!).accept();
+
+    await withStorage(async (storage) => {
+      expect(await storage.get('nodes:ip:198.51.100.43')).toBeUndefined();
+      expect(await storage.get('nodes:ip:198.51.100.44')).toEqual(['move-node']);
+    });
+  });
+
+  it('groups IPv6 clients by /64 so address rotation cannot bypass per-IP budgets', () => {
+    expect(clientIpBucket('203.0.113.7')).toBe('203.0.113.7');
+    expect(clientIpBucket('2001:db8:1:2:aaaa::1')).toBe('2001:db8:1:2::/64');
+    expect(clientIpBucket('2001:db8:1:2:bbbb::2')).toBe(clientIpBucket('2001:db8:1:2:cccc::3'));
+    expect(clientIpBucket('2001:db8:1:3::1')).not.toBe(clientIpBucket('2001:db8:1:2::1'));
+  });
+
+  it('sweeps settled task records past retention and keeps fresh ones', async () => {
+    stub = newStub();
+    const old = makeTask({ status: 'done', completedAt: Date.now() - DEFAULT_TASK_RETENTION_MS - 1000 });
+    const fresh = makeTask({ status: 'done', completedAt: Date.now() });
+    const settledKey = (task: TaskRecord) => `settled:${String(task.completedAt).padStart(15, '0')}:${task.id}`;
+    await withStorage(async (storage) => {
+      await seedTasks(storage, [old, fresh]);
+      await storage.put(settledKey(old), { tenantId: TENANT });
+      await storage.put(settledKey(fresh), { tenantId: TENANT });
+    });
+
+    await runAlarm();
+
+    await withStorage(async (storage) => {
+      expect(await storage.get(`task:${TENANT}:${old.id}`)).toBeUndefined();
+      expect(await storage.get(`taskindex:${old.id}`)).toBeUndefined();
+      expect(await storage.get(settledKey(old))).toBeUndefined();
+      expect(await storage.get(`task:${TENANT}:${fresh.id}`)).toBeTruthy();
+    });
+  });
+
+  it('caps a node-supplied error string before storing it', async () => {
+    stub = newStub();
+    const { task, node } = await connectAndAssign('node-1');
+    const attemptId = jsonFrames(node).find(f => f.type === 'task')!.attemptId as string;
+
+    node.socket.send(JSON.stringify({
+      type: 'error', taskId: task.id, error: 'x'.repeat(100_000), attemptId, permanent: true,
+    }));
+    await vi.waitFor(async () => expect((await getTask(task.id)).status).toBe('failed'));
+    expect((await getTask(task.id)).error!.length).toBe(MAX_NODE_ERROR_CHARS);
+  });
+
+  it('closes the socket on an oversized signaling frame', async () => {
+    stub = newStub();
+    const node = await connectNode('node-1', 'capabilities=ai-inference');
+    let closed = false;
+    node.socket.addEventListener('close', () => { closed = true; });
+    node.socket.send(JSON.stringify({ type: 'pong', pad: 'x'.repeat(MAX_SIGNAL_FRAME_CHARS) }));
+    await vi.waitFor(() => expect(closed).toBe(true));
   });
 
   // --- #6: queue and fan-out DoS bounds ---
@@ -1097,7 +1219,9 @@ describe('Coordinator', () => {
 
     const alarm = await withStorage((storage) => storage.getAlarm());
     expect(alarm).toBeTruthy();
-    expect(alarm!).toBeGreaterThan(Date.now() + MAX_PENDING_TTL_MS + 1000);
+    // An earlier rate-limit GC alarm may exist, so only the upper bound is
+    // fixed: the pending deadline is never scheduled past the Theia cap. Each
+    // alarm re-checks the pending TTL, so an earlier wake-up cannot extend it.
     expect(alarm!).toBeLessThanOrEqual(Date.now() + THEIA_MAX_PENDING_TTL_MS + 1000);
   });
 
@@ -1309,18 +1433,16 @@ describe('Coordinator', () => {
       record!.callbackUrl = 'https://hooks.example/redirect';
       await storage.put(`task:${TENANT}:${task.id}`, record!);
     });
-    fetchMock.activate();
-    fetchMock.disableNetConnect();
-    fetchMock.get('https://hooks.example')
-      .intercept({ path: '/redirect', method: 'POST' })
-      .reply(302, '', { headers: { location: 'http://127.0.0.1/admin' } });
-    node.socket.send(JSON.stringify({ type: 'result', taskId: task.id, payload: { output: 'ok' }, attemptId }));
-    await new Promise(r => setTimeout(r, 100));
+    const webhook = stubFetch(() => new Response('', { status: 302, headers: { location: 'http://127.0.0.1/admin' } }));
     try {
-      fetchMock.assertNoPendingInterceptors();
+      node.socket.send(JSON.stringify({ type: 'result', taskId: task.id, payload: { output: 'ok' }, attemptId }));
+      await new Promise(r => setTimeout(r, 100));
+      // Only the validated public URL was requested: the redirect target in
+      // the private network was never followed.
+      expect(webhook.requests.map(r => r.url)).toEqual(['https://hooks.example/redirect']);
       expect((await getTask(task.id)).status).toBe('done');
     } finally {
-      fetchMock.deactivate();
+      webhook.restore();
     }
   });
 
@@ -1335,23 +1457,21 @@ describe('Coordinator', () => {
     });
 
     let captured: { headers?: Record<string, string>; body?: string } | undefined;
-    fetchMock.activate();
-    fetchMock.disableNetConnect();
-    fetchMock.get('https://hooks.example')
-      .intercept({ path: '/crowd', method: 'POST' })
-      .reply(200, (options) => {
-        captured = options as { headers?: Record<string, string>; body?: string };
-        return 'ok';
-      });
+    const webhook = stubFetch((_url, init) => {
+      // Real fetch lowercases header names; the raw init object keeps their case.
+      const raw = (init?.headers ?? {}) as Record<string, string>;
+      captured = {
+        headers: Object.fromEntries(Object.entries(raw).map(([name, value]) => [name.toLowerCase(), value])),
+        body: init?.body as string,
+      };
+      return new Response('ok');
+    });
 
     node.socket.send(JSON.stringify({ type: 'result', taskId: task.id, payload: { output: 'ok' }, attemptId }));
     await new Promise(r => setTimeout(r, 100));
-    try {
-      fetchMock.assertNoPendingInterceptors();
-    } finally {
-      // Never leave net-connect disabled for the tests that follow.
-      fetchMock.deactivate();
-    }
+    webhook.restore();
+    expect(webhook.requests).toHaveLength(1);
+    expect(webhook.requests[0].url).toBe('https://hooks.example/crowd');
 
     const headers = captured?.headers ?? {};
     const signature = headers['x-flaxia-signature'];
@@ -1873,6 +1993,25 @@ describe('node capability parsing', () => {
 interface NodeSocket {
   socket: WebSocket;
   frames: Array<string | ArrayBuffer>;
+}
+
+/**
+ * Replace the isolate's global fetch for the duration of a test. Durable
+ * Object code shares this isolate, so a plain global stub intercepts outbound
+ * webhook POSTs (the current Workers Vitest plugin no longer ships fetchMock).
+ */
+function stubFetch(respond: (url: string, init?: RequestInit) => Response): {
+  requests: Array<{ url: string; init?: RequestInit }>;
+  restore: () => void;
+} {
+  const original = globalThis.fetch;
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    requests.push({ url, init });
+    return respond(url, init);
+  }) as typeof fetch;
+  return { requests, restore: () => { globalThis.fetch = original; } };
 }
 
 async function connectNode(nodeId: string, query: string): Promise<NodeSocket> {

@@ -21,6 +21,7 @@ import {
   isTheiaExpertCapability,
   theiaExpertCapability,
   THEIA_DLLM_MODEL_ID,
+  parseIPv6Address,
 } from "@flaxia/sdk";
 import { clampByteCapacity, createWebhookSignature, MAX_NODE_EXPERT_CAPABILITIES, validateCallbackUrl } from "../security";
 import { parseWarmModels } from "../crowd";
@@ -95,8 +96,37 @@ export const MAX_RESULT_BYTES = 4 * 1024 * 1024;
 /** Progress token ceiling (#21) and per-task send rate. */
 export const MAX_PROGRESS_TOKEN_CHARS = 4096;
 export const MAX_PROGRESS_PER_SECOND = 50;
+/** Node-supplied error text ceiling; it is persisted and relayed. */
+export const MAX_NODE_ERROR_CHARS = 2048;
+/** Ceiling on one inbound signaling frame before it is JSON-parsed. */
+export const MAX_SIGNAL_FRAME_CHARS = 8 * 1024 * 1024;
+/** Burst of persisted `pong` updates allowed per socket... */
+const PONG_BURST = 5;
+/** ...refilled at one token per 200 ms (5/s sustained). */
+const PONG_REFILL_MS = 200;
+/**
+ * How long a settled task record stays readable (polling, webhook retries)
+ * before the alarm sweep removes it. Without a sweep the single shared DO
+ * grows forever and eventually rejects writes for every tenant.
+ */
+export const DEFAULT_TASK_RETENTION_MS = 24 * 60 * 60 * 1000;
+/** Task records examined per alarm sweep; bounds work per invocation. */
+const TASK_SWEEP_LIMIT = 100;
 /** WebSocket bytes queued for an older SDK without per-token acknowledgements. */
 const MAX_LEGACY_SUBSCRIBER_BUFFERED_BYTES = 256 * 1024;
+
+/**
+ * Group a client address for per-IP budgets. One IPv6 host usually controls a
+ * whole /64 and can rotate source addresses for free, so a literal /128 key
+ * would make the register and live-node limits unbounded. IPv4 stays exact.
+ */
+export function clientIpBucket(raw: string): string {
+  const ip = raw.trim().toLowerCase();
+  if (!ip.includes(":")) return ip;
+  const groups = parseIPv6Address(ip);
+  if (!groups) return ip;
+  return `${groups.slice(0, 4).map(group => group.toString(16)).join(":")}::/64`;
+}
 
 interface NodeRecord {
   id: string;
@@ -134,6 +164,8 @@ interface NodeRecord {
   awaitingPong?: boolean;
   /** Lease for the task currently holding this node; fenced by attempt generation. */
   reservation?: NodeReservation;
+  /** Client IP at connect time, used to enforce the per-IP live-node cap. */
+  connectIp?: string;
 }
 
 /**
@@ -364,6 +396,8 @@ export function validateResultPayload(result: unknown): { ok: true } | { ok: fal
 export class Coordinator extends DurableObject<Env> {
   private pendingCache: string[] | null = null;
   private processingCache: string[] | null = null;
+  /** Token bucket per socket; coalesces heartbeat frame floods. */
+  private pongBuckets = new WeakMap<WebSocket, { tokens: number; last: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -435,6 +469,16 @@ export class Coordinator extends DurableObject<Env> {
   private async handleWebSocket(request: Request, url: URL): Promise<Response> {
     const nodeId = url.searchParams.get("nodeId");
     if (!nodeId) return new Response("nodeId is required", { status: 400 });
+    // Ghost-node cap: bound the number of concurrently connected nodes per
+    // client IP. Node tokens are minted anonymously, so the register rate
+    // limit only bounds the minting rate — without a live-node ceiling a
+    // single IP can still grow the pool without bound over time.
+    const connectIp = clientIpBucket(request.headers.get("CF-Connecting-IP") || "unknown");
+    const nodeIpCap = parseInt(this.env.MAX_NODES_PER_IP || '5', 10) || 5;
+    const ipNodes = (await this.ctx.storage.get<string[]>(`nodes:ip:${connectIp}`)) || [];
+    if (!ipNodes.includes(nodeId) && ipNodes.length >= nodeIpCap) {
+      return new Response("Node capacity exceeded for this IP", { status: 429 });
+    }
     const capabilities = (url.searchParams.get("capabilities") || "").split(",").filter(Boolean) as WorkloadType[];
     // The Worker copies these from the signed node token. Re-validate here so
     // an internal /ws request cannot smuggle an arbitrary expert claim into a
@@ -527,9 +571,22 @@ export class Coordinator extends DurableObject<Env> {
       warmModels,
       wasmMemoryBytes,
       assignedCount: existing?.assignedCount ?? 0,
+      connectIp,
     };
 
+    // A reconnect from a different address must not leave the id in the old
+    // IP's list: the close handler for the previous socket returns early while
+    // the new socket is alive, so nothing else would ever release it.
+    if (existing?.connectIp && existing.connectIp !== connectIp) {
+      await this.releaseNodeIpSlot(existing.connectIp, nodeId);
+    }
+
     await this.ctx.storage.put(`node:${nodeId}`, node);
+
+    if (!ipNodes.includes(nodeId)) {
+      ipNodes.push(nodeId);
+      await this.ctx.storage.put(`nodes:ip:${connectIp}`, ipNodes);
+    }
 
     const idleNodes = await this.getIdleNodes();
     if (resumeTask) {
@@ -578,6 +635,14 @@ export class Coordinator extends DurableObject<Env> {
     // meaning and is dropped without touching task state.
     if (message instanceof ArrayBuffer) return;
 
+    // Bound the frame before parsing: the largest legitimate message is a
+    // 4 MiB result plus JSON overhead, and the Durable Object is shared by
+    // every tenant.
+    if (message.length > MAX_SIGNAL_FRAME_CHARS) {
+      try { ws.close(1009, "message too large"); } catch {}
+      return;
+    }
+
     let data: Record<string, unknown>;
     try {
       data = JSON.parse(message as string);
@@ -593,6 +658,20 @@ export class Coordinator extends DurableObject<Env> {
 
       const nodeId = connectionId;
       if (data.type === "pong") {
+        // Coalesce heartbeats: a pong costs a durable read + write, so a flood
+        // of tiny pongs must not serialize the shared DO's storage. A small
+        // burst is allowed because a client may legitimately send a heartbeat
+        // and a resource update back to back.
+        const now = Date.now();
+        const bucket = this.pongBuckets.get(ws) ?? { tokens: PONG_BURST, last: now };
+        bucket.tokens = Math.min(PONG_BURST, bucket.tokens + (now - bucket.last) / PONG_REFILL_MS);
+        bucket.last = now;
+        if (bucket.tokens < 1) {
+          this.pongBuckets.set(ws, bucket);
+          return;
+        }
+        bucket.tokens -= 1;
+        this.pongBuckets.set(ws, bucket);
         const node = await this.ctx.storage.get<NodeRecord>(`node:${nodeId}`);
         if (node) {
           node.lastPongAt = Date.now();
@@ -715,7 +794,12 @@ export class Coordinator extends DurableObject<Env> {
     const taskId = typeof data.taskId === "string" ? data.taskId : "";
     if (!taskId) return;
     const isError = data.type !== "result";
-    const error = typeof data.error === "string" ? data.error : "Node error";
+    // The node controls this string and it is persisted, fanned out to
+    // subscribers and signed into the webhook: cap it so one bad message
+    // cannot grow a durable record by megabytes.
+    const error = typeof data.error === "string" && data.error
+      ? data.error.slice(0, MAX_NODE_ERROR_CHARS)
+      : "Node error";
 
     const attemptId = await this.acceptAttempt(ws, taskId, nodeId, data.attemptId);
     if (!attemptId) return;
@@ -819,6 +903,8 @@ export class Coordinator extends DurableObject<Env> {
     }
 
     await this.ctx.storage.delete(`node:${tag}`);
+    // Release the node's slot in the per-IP live-node cap.
+    await this.releaseNodeIpSlot(node?.connectIp, tag);
     const idleNodes = await this.getIdleNodes();
     await this.ctx.storage.put("nodes:idle", idleNodes.filter(id => id !== tag));
 
@@ -1193,6 +1279,7 @@ export class Coordinator extends DurableObject<Env> {
     task.resultAttemptId = attemptId;
     task.completedAt = Date.now();
     await this.ctx.storage.put(this.taskKey(task.tenantId, taskId), task);
+    await this.ctx.storage.put(this.settledKey(task.completedAt, taskId), { tenantId: task.tenantId });
     await this.retireAttempt(taskId);
     await this.ctx.storage.delete(`flow:${taskId}`);
     await this.removeFromTenantPending(task.tenantId, taskId);
@@ -1289,6 +1376,7 @@ export class Coordinator extends DurableObject<Env> {
     task.error = error;
     task.completedAt = Date.now();
     await this.ctx.storage.put(this.taskKey(task.tenantId, taskId), task);
+    await this.ctx.storage.put(this.settledKey(task.completedAt, taskId), { tenantId: task.tenantId });
 
     if (task.assignedNodeId) {
       const processing = await this.getProcessing();
@@ -1719,6 +1807,10 @@ export class Coordinator extends DurableObject<Env> {
           await this.failTask(node.currentTaskId, "Node stale", undefined, false);
         }
         await this.ctx.storage.delete(key);
+        // The socket may already be gone (abrupt disconnect), so the close
+        // handler never released this node's per-IP slot. Release it here or
+        // the IP hits its cap after a handful of ghost nodes.
+        await this.releaseNodeIpSlot(node.connectIp, nodeId);
         const idx = idleNodes.indexOf(nodeId);
         if (idx !== -1) idleNodes.splice(idx, 1);
         continue;
@@ -1739,13 +1831,21 @@ export class Coordinator extends DurableObject<Env> {
     }
     await this.ctx.storage.put("nodes:idle", reconciledIdle);
 
-    // GC expired rate-limit entries.
-    const rateEntries = await this.ctx.storage.list({ prefix: "rate:" });
+    await this.sweepTerminalTasks(now);
+
+    // GC expired rate-limit entries. Paged: an address-rotating flood can
+    // create far more keys than one alarm should materialize in memory.
+    const rateLimit = 1000;
+    const rateEntries = await this.ctx.storage.list({ prefix: "rate:", limit: rateLimit });
     for (const [key, entry] of rateEntries) {
       const rate = entry as unknown as RateEntry;
       if (now > rate.resetAt) {
         await this.ctx.storage.delete(key);
       }
+    }
+    if (rateEntries.size === rateLimit) {
+      // More may remain; come back soon instead of loading everything at once.
+      await this.scheduleAlarmAt(now + 1000);
     }
 
     const pending = await this.getPending();
@@ -1757,6 +1857,39 @@ export class Coordinator extends DurableObject<Env> {
     }
   }
 
+  /** Time-ordered index key for the terminal-task sweep. */
+  private settledKey(completedAt: number, taskId: string): string {
+    return `settled:${String(completedAt).padStart(15, "0")}:${taskId}`;
+  }
+
+  /**
+   * Remove settled task records past their retention window. Every tenant
+   * shares one Durable Object, so an unbounded task history would eventually
+   * exhaust its storage and break enqueue for everyone. The `settled:` index
+   * is time-ordered, so the first page is the oldest and the sweep always
+   * makes progress; work per alarm is bounded.
+   */
+  private async sweepTerminalTasks(now: number): Promise<void> {
+    const configured = parseInt(this.env.TASK_RETENTION_MS || "", 10);
+    const retention = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_TASK_RETENTION_MS;
+    const prefix = "settled:";
+    const entries = await this.ctx.storage.list<{ tenantId?: string }>({ prefix, limit: TASK_SWEEP_LIMIT });
+    let removed = 0;
+    for (const [key, value] of entries) {
+      const settledAt = Number(key.slice(prefix.length, prefix.length + 15));
+      if (!Number.isFinite(settledAt) || now - settledAt < retention) continue;
+      const taskId = key.slice(prefix.length + 16);
+      if (value?.tenantId) await this.ctx.storage.delete(this.taskKey(value.tenantId, taskId));
+      await this.ctx.storage.delete(`taskindex:${taskId}`);
+      await this.ctx.storage.delete(key);
+      removed++;
+    }
+    if (removed > 0 && removed === entries.size) {
+      // A full page of expired entries: more may remain, come back soon.
+      await this.scheduleAlarmAt(now + 1000);
+    }
+  }
+
   // --- Rate limiting (storage-backed, shared across Worker isolates) ---
 
   private async checkRateLimitKey(key: string, max: number, windowMs = 60000): Promise<boolean> {
@@ -1764,6 +1897,9 @@ export class Coordinator extends DurableObject<Env> {
     const entry = await this.ctx.storage.get<RateEntry>(key);
     if (!entry || now > entry.resetAt) {
       await this.ctx.storage.put(key, { count: 1, resetAt: now + windowMs });
+      // The alarm is the only GC for rate keys. Ensure it runs even when no
+      // node or task keeps the alarm alive (register-only traffic).
+      await this.scheduleAlarmAt(now + windowMs + 1000);
       return true;
     }
     if (entry.count >= max) return false;
@@ -1773,10 +1909,35 @@ export class Coordinator extends DurableObject<Env> {
   }
 
   private async checkIpRateLimit(request: Request, kind: string): Promise<boolean> {
-    const maxStr = this.env.RATE_LIMIT_MAX || '100';
-    const max = parseInt(maxStr, 10) || 100;
-    const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+    // `/nodes/register` mints node tokens anonymously, so it gets its own,
+    // much tighter budget than the generic route limiter: the shared
+    // RATE_LIMIT_MAX (100/min) let one IP mint 100 ghost nodes every minute.
+    const maxStr = kind === "register"
+      ? (this.env.REGISTER_RATE_MAX || '10')
+      : (this.env.RATE_LIMIT_MAX || '100');
+    const max = parseInt(maxStr, 10) || (kind === "register" ? 10 : 100);
+    const ip = clientIpBucket(request.headers.get('CF-Connecting-IP') || 'unknown');
     return this.checkRateLimitKey(`rate:${kind}:${ip}`, max);
+  }
+
+  /**
+   * Drop a node id from its per-IP live-node list. Called from every path that
+   * ends a node's life (socket close, stale garbage collection, reconnect from
+   * a different address): a slot that is never released would eventually lock
+   * the whole IP out of the pool. The key is deleted with the last slot so the
+   * list cannot accumulate empty entries.
+   */
+  private async releaseNodeIpSlot(connectIp: string | undefined, nodeId: string): Promise<void> {
+    if (!connectIp) return;
+    const key = `nodes:ip:${connectIp}`;
+    const ipNodes = (await this.ctx.storage.get<string[]>(key)) || [];
+    const next = ipNodes.filter(id => id !== nodeId);
+    if (next.length === ipNodes.length) return;
+    if (next.length === 0) {
+      await this.ctx.storage.delete(key);
+    } else {
+      await this.ctx.storage.put(key, next);
+    }
   }
 
   // --- Helpers ---

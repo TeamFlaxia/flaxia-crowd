@@ -83,6 +83,12 @@
 | 購読者/タスク | 8 | `429` |
 | 購読 upgrade/タスク | 30/分 | `429` |
 | 1 パスの割り当て対象 | 32 タスク | 残りは次回以降 |
+| ノード登録 | 10/分/IP（`REGISTER_RATE_MAX`） | `429`（汎用 `RATE_LIMIT_MAX`=100 とは別枠） |
+| 同時接続ノード | 5/IP（`MAX_NODES_PER_IP`） | 新規 `/signal` は `429`。IPv6 は /64 単位で数える |
+| 受信フレーム | 8 MiB | `1009` で切断（パース前） |
+| 永続化 pong | 5 バースト / 5/秒/ソケット | 超過分は破棄（storage 書き込みを防ぐ） |
+| ノードのエラー文字列 | 2,048 文字 | 保存・転送前に切り詰め |
+| 終了タスクの保持 | 24 時間（`TASK_RETENTION_MS`） | `settled:` インデックスから alarm が削除 |
 
 `alarm()` は processing のタイムアウトに加えて pending も巡回し、
 `queuedAt + min(timeoutMs, cap)` を超えたタスクを失敗させる（cap は通常 5 分、
