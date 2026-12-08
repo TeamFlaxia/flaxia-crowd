@@ -17,6 +17,15 @@ describe('node model cache snapshot', () => {
     expect(isNodeModelCacheSnapshot({ ...base, entries: Array(9).fill(base.entries[0]) }, now)).toBe(false);
   });
 
+  it('rejects identity fields that are unsafe to embed in paths or logs', () => {
+    for (const modelId of ['../x', '/absolute', 'a\\b', 'a\u0000b', 'x'.repeat(129)]) {
+      expect(isNodeModelCacheSnapshot({ ...base, entries: [{ ...base.entries[0], modelId }] }, now)).toBe(false);
+    }
+    for (const revision of ['..', 'a\u007fb', '']) {
+      expect(isNodeModelCacheSnapshot({ ...base, entries: [{ ...base.entries[0], revision }] }, now)).toBe(false);
+    }
+  });
+
   it('keeps an explicit layer range bounded', () => {
     expect(isNodeModelCacheSnapshot({ ...base, entries: [{ ...base.entries[0], layerRange: [4, 12] }] }, now)).toBe(true);
     expect(isNodeModelCacheSnapshot({ ...base, entries: [{ ...base.entries[0], layerRange: [4, 1e9] }] }, now)).toBe(false);

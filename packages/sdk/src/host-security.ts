@@ -135,8 +135,12 @@ export function isNonPublicIPv6Address(groups: readonly number[]): boolean {
   // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96) forms are just
   // alternate spellings of an embedded IPv4 destination: reject them all.
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && (g5 === 0 || g5 === 0xffff)) return true;
+  // IPv4-translated (::ffff:0:0:0/96): another spelling that embeds an IPv4
+  // destination, like the mapped prefix above.
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return true;
   if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
   if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
   if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
   if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true; // 100::/64 discard-only
   if (g0 === 0x0064 && g1 === 0xff9b) return true; // NAT64 64:ff9b::/96 and 64:ff9b:1::/48
@@ -167,6 +171,18 @@ export function isSafePublicHostname(hostname: string): boolean {
     return !isBlockedIPv6Host(host);
   }
   if (!/^[a-z0-9.-]+$/.test(host)) return false;
+  // Single-label names resolve through the resolver's search domains or the
+  // hosts file (`ip6-localhost`, `metadata`, ...), never through public DNS.
+  if (!host.includes('.')) return false;
+  // A numeric last label makes the URL parser interpret the whole host as an
+  // IPv4 address in some notation (decimal `2130706433`, hex `0x7f000001`,
+  // octal, or short `127.1`). parseIPv4Address only understands the canonical
+  // dotted quad, so anything else numeric must be rejected instead of being
+  // accepted as a "hostname" that later resolves to loopback.
+  const lastLabel = host.slice(host.lastIndexOf('.') + 1);
+  if (/^(?:0x[0-9a-f]*|[0-9]+)$/.test(lastLabel)) {
+    return parseIPv4Address(host) !== null && !isBlockedIPv4Host(host);
+  }
   return !isBlockedIPv4Host(host);
 }
 

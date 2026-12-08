@@ -23,6 +23,15 @@ describe('shared hostname security rules', () => {
     '100.64.0.1',
     '[::1]',
     '[fc00::1]',
+    // Alternate IPv4 notations the URL parser resolves to loopback/private.
+    '2130706433',
+    '0x7f000001',
+    '0177.0.0.1',
+    '127.1',
+    '0',
+    // Single-label names resolve via search domains / the hosts file.
+    'ip6-localhost',
+    'metadata',
   ])('rejects unsafe host %s', (host) => {
     expect(isSafePublicHostname(host)).toBe(false);
   });
@@ -51,6 +60,8 @@ describe('shared hostname security rules', () => {
     '[100::1]', // discard-only
     '[::ffff:192.168.1.1]', // IPv4-mapped private
     '[::ffff:8.8.8.8]', // all mapped addresses are rejected here
+    '[::ffff:0:127.0.0.1]', // IPv4-translated
+    '[fec0::1]', // deprecated site-local
     '[1:2:3:4:5:6:7]', // malformed: fail closed
   ])('blocks IPv6 range %s', (host) => {
     expect(isBlockedIPv6Host(host)).toBe(true);

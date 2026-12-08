@@ -51,6 +51,22 @@ function normalizeBaseUrl(raw: string): string {
   return base;
 }
 
+/** Task ids accepted by the worker's SAFE_ID rule. */
+const SAFE_TASK_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+/**
+ * Validate and encode a task id for use as one path segment. Without this a
+ * caller-supplied id such as `../queue/stats` would rewrite the authenticated
+ * request path (confused deputy); `encodeURIComponent` alone keeps `..`
+ * intact, so the shape is checked first.
+ */
+function encodeTaskId(taskId: string): string {
+  if (typeof taskId !== 'string' || !SAFE_TASK_ID.test(taskId) || /^\.+$/.test(taskId)) {
+    throw new ValidationError('taskId must be a safe identifier');
+  }
+  return encodeURIComponent(taskId);
+}
+
 export class FlaxiaClient {
   private apiKey: string;
   private baseUrl: string;
@@ -102,7 +118,7 @@ export class FlaxiaClient {
   }
 
   async getTask(taskId: string): Promise<TaskRecord> {
-    const response = await fetch(`${this.baseUrl}/crowd/tasks/${taskId}`, {
+    const response = await fetch(`${this.baseUrl}/crowd/tasks/${encodeTaskId(taskId)}`, {
       headers: {
         'Authorization': `Bearer ${this.apiKey}`,
       },

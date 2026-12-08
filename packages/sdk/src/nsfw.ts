@@ -40,7 +40,12 @@ export function resolveNsfwTags(detections: NudeNetDetection[] | undefined): Nsf
   for (const detection of detections) {
     if (detection.score < NSFW_LABEL_THRESHOLD) continue;
     if (NSFW_EXPLICIT_LABELS.has(detection.label)) nsfw = true;
-    const elementTag = NSFW_ELEMENT_TAGS[detection.label];
+    // Own-property lookup only: a node-controlled label such as `__proto__`
+    // or `constructor` must not walk the prototype chain and return a
+    // non-string "tag".
+    const elementTag = Object.prototype.hasOwnProperty.call(NSFW_ELEMENT_TAGS, detection.label)
+      ? NSFW_ELEMENT_TAGS[detection.label]
+      : undefined;
     if (elementTag) tags.add(elementTag);
   }
 

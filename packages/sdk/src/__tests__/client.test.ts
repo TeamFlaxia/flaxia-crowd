@@ -169,6 +169,13 @@ describe('FlaxiaClient', () => {
       });
     });
 
+    it('rejects an id that would rewrite the authenticated request path', async () => {
+      await expect(client.getTask('../queue/stats')).rejects.toThrow(ValidationError);
+      await expect(client.getTask('..')).rejects.toThrow(ValidationError);
+      await expect(client.getTask('a/b')).rejects.toThrow(ValidationError);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
     it('throws TaskNotFoundError for 404', async () => {
       (fetch as any).mockResolvedValue({
         ok: false,

@@ -30,10 +30,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Identity text reported by a node (`modelId`, `revision`, `dtype`) is later
+ * used by hosts as a cache key and log field. Bound it and reject control
+ * characters, backslashes and dot segments so it is safe to embed.
+ */
+function isSafeIdentity(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= max &&
+    !/[\u0000-\u001f\u007f\\]/.test(value) && !value.includes('..') && value[0] !== '/';
+}
+
 function isEntry(value: unknown): value is ModelCacheEntryStatus {
-  if (!isRecord(value) || typeof value.modelId !== 'string' || !value.modelId || value.modelId.length > 128 ||
-      typeof value.revision !== 'string' || !value.revision || value.revision.length > 128 ||
-      typeof value.dtype !== 'string' || !value.dtype || value.dtype.length > 32 ||
+  if (!isRecord(value) || !isSafeIdentity(value.modelId, 128) ||
+      !isSafeIdentity(value.revision, 128) ||
+      !isSafeIdentity(value.dtype, 32) ||
       (value.backend !== 'wasm' && value.backend !== 'cpu' && value.backend !== 'webgpu') ||
       (value.state !== 'loading' && value.state !== 'ready' && value.state !== 'evicting' && value.state !== 'failed') ||
       !Number.isInteger(value.referenceCount) || (value.referenceCount as number) < 0 || (value.referenceCount as number) > 64) {
