@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { rankPlacementCandidates, reservationBlocksAllocation, reservationMatches } from '../scheduler';
+import { rankPlacementCandidates, reservationBlocksAllocation, reservationMatches, selectBestPlacementCandidate } from '../scheduler';
 
 const candidate = (nodeId: string, overrides: Partial<Parameters<typeof rankPlacementCandidates>[0][number]> = {}) => ({
   nodeId,
@@ -64,6 +64,32 @@ describe('inference placement', () => {
     ]);
     expect(fairness.map(({ candidate: item }) => item.nodeId)).toEqual(['fewer-assignments', 'more-assignments']);
     expect(fairness[0].reason).toBe('assignment-count');
+  });
+});
+
+describe('linear candidate selection', () => {
+  it('matches the sorted ranking (winner and reason) for random candidate sets', () => {
+    // Deterministic PRNG so a failure is reproducible.
+    let seed = 42;
+    const random = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 2 ** 32;
+    };
+    for (let round = 0; round < 300; round++) {
+      const count = Math.floor(random() * 12);
+      const candidates = Array.from({ length: count }, (_, index) => candidate(`node-${index}`, {
+        warmModel: random() < 0.15,
+        warmBase: random() < 0.2,
+        gpuCompletionMs: random() < 0.5 ? null : Math.floor(random() * 50),
+        capacityBytes: random() < 0.5 ? null : Math.floor(random() * 1_000_000),
+        cpuLoad: random() < 0.5 ? null : random(),
+        assignedCount: Math.floor(random() * 10),
+        connectedAt: Math.floor(random() * 1_000),
+        needsHeartbeat: random() < 0.1,
+        lowMemoryPenalty: random() < 0.1,
+      }));
+      expect(selectBestPlacementCandidate(candidates)).toEqual(rankPlacementCandidates(candidates)[0]);
+    }
   });
 });
 
