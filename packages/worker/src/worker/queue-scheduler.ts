@@ -86,13 +86,20 @@ export function orderPendingTasks(
       tenants.push(...tenants.splice(0, cursorIndex));
     }
 
+    // Drain each tenant queue once by index pointer, tracking how many tasks
+    // remain so we don't rescan every queue on each iteration.
+    const positions = new Array<number>(tenants.length).fill(0);
+    let remaining = 0;
+    for (const queue of queues.values()) remaining += queue.length;
+
     let index = 0;
     let served = tenants[0] === tenantCursor && Number.isInteger(tenantServed)
       ? Math.max(0, Math.min(TENANT_WEIGHT_MAX - 1, tenantServed)) : 0;
-    while ([...queues.values()].some((queue) => queue.length)) {
+    while (remaining > 0) {
       const tenantId = tenants[index];
       const queue = queues.get(tenantId)!;
-      if (!queue.length) {
+      const position = positions[index];
+      if (position >= queue.length) {
         index = (index + 1) % tenants.length;
         served = 0;
         continue;
@@ -101,10 +108,12 @@ export function orderPendingTasks(
       const weight = Number.isInteger(requestedWeight)
         ? Math.max(TENANT_WEIGHT_MIN, Math.min(TENANT_WEIGHT_MAX, requestedWeight!))
         : TENANT_WEIGHT_MIN;
-      const task = queue.shift()!;
+      const task = queue[position];
+      positions[index] = position + 1;
+      remaining--;
       ordered.push(task);
       served++;
-      if (served >= weight || !queue.length) {
+      if (served >= weight || positions[index] >= queue.length) {
         index = (index + 1) % tenants.length;
         served = 0;
       }

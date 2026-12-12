@@ -237,15 +237,61 @@ export async function loadFriedFlaxiaDllm(expert?: string): Promise<DllmModel> {
   return load;
 }
 
+export type DllmSessionPhase = 'generate' | 'denoise';
+
 /**
- * Reusable denoise sessions, keyed by base model + canvas/baseVersion. A
- * version change gets a new key; a model change (base vs. expert instance)
- * replaces the entry. The committed prefix itself lives in the wasm session,
- * so consecutive rounds on one canvas forward only the fresh 32-token block.
+ * Everything that determines the token sequence committed into a session's
+ * prefix. A session may only be reused when all of it is unchanged.
+ */
+export interface DllmSessionContext {
+  /** Expert/LoRA adapter identity; omitted means the base model. */
+  expert?: string;
+  /** Task phase; omitted means `generate`. */
+  phase?: DllmSessionPhase;
+  /** Chat turns tokenized by `buildChatTokens`. */
+  messages?: readonly { readonly role: string; readonly content: string }[];
+  /** Canvas text tokenized for `denoise`. */
+  canvasText?: string;
+}
+
+/**
+ * FNV-1a over the canonical prompt + canvas content.
+ *
+ * The wasm session keeps its committed KV prefix and `DllmSession` exposes no
+ * way to compare it with a new token sequence, so the JS registry has to prove
+ * the input is identical before reusing it. Hashing (rather than storing the
+ * full text) keeps the key bounded and avoids retaining the canvas twice.
+ */
+function contentFingerprint(context: DllmSessionContext): string {
+  const messages = (context.messages ?? []).map((message) => [
+    String(message.role),
+    String(message.content),
+  ]);
+  return fnv1a(JSON.stringify([messages, context.canvasText ?? '']));
+}
+
+function fnv1a(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Reusable denoise sessions, keyed by base model + expert + phase +
+ * canvas/baseVersion, with the content fingerprint stored on the entry. A key
+ * change (expert, phase or version) gets its own slot; a model-instance or
+ * content-fingerprint change disposes the old committed prefix and rebuilds it.
+ * The prefix itself lives in the wasm session, so consecutive rounds on one
+ * unchanged canvas forward only the fresh 32-token block.
  */
 interface DllmSessionEntry {
   model: DllmModel;
   session: DllmSessionHandle;
+  /** Fingerprint of the prompt/canvas the committed prefix was built from. */
+  fingerprint: string;
   touched: number;
 }
 
@@ -259,27 +305,46 @@ function disposeSession(entry: DllmSessionEntry | undefined): void {
   } catch {}
 }
 
+function sessionKey(canvasVersion: string | number | undefined, context: DllmSessionContext): string {
+  const expert = context.expert ?? 'base';
+  const phase = context.phase ?? 'generate';
+  const version = canvasVersion === undefined ? 'none' : String(canvasVersion);
+  return `${DLLM_MODEL_ID}:${expert}:${phase}:${version}`;
+}
+
 export async function acquireDllmSession(
   model: DllmModel,
   canvasVersion?: string | number,
+  context: DllmSessionContext = {},
 ): Promise<DllmSessionHandle> {
-  const version = canvasVersion === undefined ? 'generate' : String(canvasVersion);
-  const key = `${DLLM_MODEL_ID}:${version}`;
+  const key = sessionKey(canvasVersion, context);
+  const fingerprint = contentFingerprint(context);
   const existing = dllmSessions.get(key);
-  if (existing?.model === model) {
+  if (existing?.model === model && existing.fingerprint === fingerprint) {
     existing.touched = Date.now();
     return existing.session;
   }
+  // A different model instance or different prompt/canvas content means the
+  // committed prefix no longer matches; never hand it back.
   disposeSession(existing);
   dllmSessions.delete(key);
   const { DllmSession } = await import('../../vendor/friedflaxia/friedflaxia_wasm.js');
   const session = new DllmSession() as DllmSessionHandle;
-  dllmSessions.set(key, { model, session, touched: Date.now() });
-  // Bound memory when many canvas versions arrive on one node.
+  dllmSessions.set(key, { model, session, fingerprint, touched: Date.now() });
+  // Bound memory when many canvas versions arrive on one node. Scan for the
+  // least-recently-touched entry in place; no entries copy and no sort.
   while (dllmSessions.size > MAX_DLLM_SESSIONS) {
-    const oldest = [...dllmSessions.entries()].sort((a, b) => a[1].touched - b[1].touched)[0];
-    disposeSession(oldest?.[1]);
-    dllmSessions.delete(oldest[0]);
+    let oldestKey: string | undefined;
+    let oldestTouched = Number.POSITIVE_INFINITY;
+    for (const [key, entry] of dllmSessions) {
+      if (entry.touched < oldestTouched) {
+        oldestTouched = entry.touched;
+        oldestKey = key;
+      }
+    }
+    if (oldestKey === undefined) break;
+    disposeSession(dllmSessions.get(oldestKey));
+    dllmSessions.delete(oldestKey);
   }
   return session;
 }

@@ -40,9 +40,11 @@ export async function handleTheiaInference(
     model ??
     (await loadFriedFlaxiaDllm(typeof expert === 'string' ? expert : undefined));
   // An injected model is a test seam (no real wasm session); the worker path
-  // keeps one session per base model + canvas/baseVersion and reuses its
-  // committed prefix across rounds.
-  const canvasVersion = (payload as { canvas?: { version?: unknown } }).canvas?.version;
+  // keeps one session per model + expert + phase + canvas/baseVersion + prompt
+  // content and reuses its committed prefix across rounds.
+  const request = payload as TheiaInferencePayload;
+  const canvasVersion = request.canvas?.version;
+  const phase = request.phase === 'denoise' ? 'denoise' : 'generate';
   let session: Awaited<ReturnType<typeof acquireDllmSession>> | undefined;
   if (!injected) {
     try {
@@ -51,6 +53,12 @@ export async function handleTheiaInference(
         typeof canvasVersion === 'string' || typeof canvasVersion === 'number'
           ? canvasVersion
           : undefined,
+        {
+          expert: typeof expert === 'string' ? expert : undefined,
+          phase,
+          messages: request.messages,
+          canvasText: request.canvas?.text,
+        },
       );
     } catch {
       // A non-wasm test model (or an uninitialised runtime) keeps the original

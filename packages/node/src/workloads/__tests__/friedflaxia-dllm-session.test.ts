@@ -103,6 +103,74 @@ describe('dLLM session reuse and denoise timing', () => {
     expect(await acquireDllmSession(model, 7)).not.toBe(first);
   });
 
+  it('reuses one session for the same expert, phase, version and content', async () => {
+    const model = fakeModel();
+    const context = {
+      expert: 'legal',
+      phase: 'denoise' as const,
+      messages: [{ role: 'user', content: 'rewrite this' }],
+      canvasText: 'hello world',
+    };
+    const first = await acquireDllmSession(model, 3, context);
+    const again = await acquireDllmSession(model, 3, context);
+    expect(again).toBe(first);
+    expect(sessionCtor).toHaveBeenCalledTimes(1);
+  });
+
+  it('disposes the old session and builds a new one when the prompt text changes', async () => {
+    const model = fakeModel();
+    const base = { phase: 'generate' as const, messages: [{ role: 'user', content: 'one' }] };
+    const first = await acquireDllmSession(model, 1, base);
+    const second = await acquireDllmSession(model, 1, {
+      ...base,
+      messages: [{ role: 'user', content: 'two' }],
+    });
+    expect(second).not.toBe(first);
+    expect(first.free).toHaveBeenCalledTimes(1);
+    expect(sessionCtor).toHaveBeenCalledTimes(2);
+  });
+
+  it('creates a separate session for a different expert', async () => {
+    const model = fakeModel();
+    const content = {
+      phase: 'denoise' as const,
+      messages: [{ role: 'user', content: 'hi' }],
+      canvasText: 'canvas',
+    };
+    const base = await acquireDllmSession(model, 2, content);
+    const expert = await acquireDllmSession(model, 2, { ...content, expert: 'legal' });
+    expect(expert).not.toBe(base);
+    expect(sessionCtor).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps generate and denoise sessions separate', async () => {
+    const model = fakeModel();
+    const shared = {
+      messages: [{ role: 'user', content: 'hi' }],
+      canvasText: 'canvas',
+    };
+    const generate = await acquireDllmSession(model, 4, { ...shared, phase: 'generate' });
+    const denoise = await acquireDllmSession(model, 4, { ...shared, phase: 'denoise' });
+    expect(denoise).not.toBe(generate);
+    expect(sessionCtor).toHaveBeenCalledTimes(2);
+  });
+
+  it('reuses the committed prefix for the same canvas text across rounds', async () => {
+    const model = fakeModel();
+    const context = {
+      expert: 'legal',
+      phase: 'denoise' as const,
+      messages: [{ role: 'user', content: 'continue' }],
+      canvasText: 'same canvas text',
+    };
+    const first = await acquireDllmSession(model, 5, context);
+    // `round` lives on the payload, not the session context: a later round with
+    // unchanged content must reuse the committed prefix.
+    const nextRound = await acquireDllmSession(model, 5, { ...context });
+    expect(nextRound).toBe(first);
+    expect(sessionCtor).toHaveBeenCalledTimes(1);
+  });
+
   it('logs one timing line per denoise without token ids or URLs', async () => {
     const session = fakeSession();
     await runTheiaInference(fakeModel(), {

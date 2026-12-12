@@ -36,6 +36,9 @@ const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const MAX_AUDIO_SAMPLES = 30 * EMBEDDING_GEMMA_AUDIO_SAMPLE_RATE;
 const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 30_000;
+/** Bound concurrent media fetches so decoded bitmaps do not pile up in memory. */
+const MEDIA_CONCURRENCY = 4;
+const VIDEO_FRAME_CONCURRENCY = 16;
 
 let model: MultimodalWasmModel | null = null;
 let modelLoad: Promise<MultimodalWasmModel> | null = null;
@@ -299,13 +302,14 @@ export async function handleFriedFlaxiaVectorEmbed(
   const loaded = await loadFriedFlaxiaMultimodalModel();
   const preprocessStartedAt = performance.now();
 
-  const images: MediaFeatures[] = [];
-  for (const url of imageUrls) images.push(await fetchImageFeatures(loaded, url));
-  const audio = audioUrl ? await fetchAudioFeatures(loaded, audioUrl) : null;
+  const [images, audio, videoFeatures] = await Promise.all([
+    mapConcurrent(imageUrls, MEDIA_CONCURRENCY, (url) => fetchImageFeatures(loaded, url)),
+    audioUrl ? fetchAudioFeatures(loaded, audioUrl) : Promise.resolve(null),
+    videoUrl ? fetchVideoFeatures(loaded, videoUrl) : Promise.resolve(null),
+  ]);
   const videos: MediaFeatures[] = [];
   const videoCounts: VideoCount[] = [];
-  if (videoUrl) {
-    const videoFeatures = await fetchVideoFeatures(loaded, videoUrl);
+  if (videoFeatures) {
     videos.push(...videoFeatures.frames);
     videoCounts.push({ tokens: videoFeatures.rows, frames: videoFeatures.frames.length });
   }
@@ -329,12 +333,39 @@ export async function handleFriedFlaxiaVectorEmbed(
       `forwardMs=${Math.round(forwardMs)} totalMs=${Math.round(performance.now() - startedAt)}`,
   );
   // Matryoshka truncation to the public dimension and L2 re-normalization.
-  const vector = Array.from(embedding.slice(0, 768));
+  // `subarray` is a view (no copy); the returned array stays a plain
+  // `number[]` and the sum/division order is unchanged, so values are identical.
+  const truncated = embedding.subarray(0, 768);
   let norm = 0;
-  for (const value of vector) norm += value * value;
+  for (let index = 0; index < truncated.length; index += 1) {
+    norm += truncated[index] * truncated[index];
+  }
   norm = Math.sqrt(norm);
-  if (norm > 0) for (let index = 0; index < vector.length; index += 1) vector[index] /= norm;
+  const vector = new Array<number>(truncated.length);
+  for (let index = 0; index < truncated.length; index += 1) {
+    vector[index] = norm > 0 ? truncated[index] / norm : truncated[index];
+  }
   return { vector, durationMs: Math.round(performance.now() - startedAt) };
+}
+
+/** Run `worker` over `items` with bounded concurrency, preserving input order. */
+async function mapConcurrent<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const run = async (): Promise<void> => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index]);
+    }
+  };
+  const workers = Math.min(limit, items.length);
+  await Promise.all(Array.from({ length: workers }, () => run()));
+  return results;
 }
 
 async function fetchVideoFeatures(
@@ -352,15 +383,23 @@ async function fetchVideoFeatures(
   const frames: MediaFeatures[] = [];
   let rows = 0;
   try {
-    for (const bitmap of decoded.frames) {
-      const prepared = await prepareVideoFramePatches(bitmap);
-      rows = prepared.softTokens;
-      frames.push({
-        rows: prepared.softTokens,
-        data: loaded.encode_image(prepared.patches, prepared.gridHeight, prepared.gridWidth),
-      });
-      bitmap.close();
-    }
+    const preparedFrames = await mapConcurrent(
+      decoded.frames,
+      VIDEO_FRAME_CONCURRENCY,
+      async (bitmap) => {
+        try {
+          const prepared = await prepareVideoFramePatches(bitmap);
+          return {
+            rows: prepared.softTokens,
+            data: loaded.encode_image(prepared.patches, prepared.gridHeight, prepared.gridWidth),
+          };
+        } finally {
+          bitmap.close();
+        }
+      },
+    );
+    frames.push(...preparedFrames);
+    if (preparedFrames.length > 0) rows = preparedFrames[preparedFrames.length - 1].rows;
   } catch (error) {
     for (const bitmap of decoded.frames) {
       try {

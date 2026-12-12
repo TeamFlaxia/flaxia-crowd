@@ -23,6 +23,8 @@ const DEFAULT_MAX_LENGTH = 16_384;
 const DEFAULT_IMAGE_TEXT_LENGTH = 896;
 const DEFAULT_AUDIO_TEXT_LENGTH = 15_360;
 const MEDIA_WIDTH = 1024;
+/** Bound concurrent image fetches; images are encoded serially in URL order. */
+const IMAGE_FETCH_CONCURRENCY = 4;
 
 let model: D1Model | null = null;
 let modelLoad: Promise<D1Model> | null = null;
@@ -162,6 +164,26 @@ export async function decideWithModel(
   };
 }
 
+/** Run `worker` over `items` with bounded concurrency, preserving input order. */
+async function mapConcurrent<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const run = async (): Promise<void> => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index]);
+    }
+  };
+  const workers = Math.min(limit, items.length);
+  await Promise.all(Array.from({ length: workers }, () => run()));
+  return results;
+}
+
 export async function decideWithMedia(
   d1: D1MultimodalWasmModel,
   payload: AiInferencePayload,
@@ -180,8 +202,10 @@ export async function decideWithMedia(
     prefixRows += features.length / MEDIA_WIDTH;
     parts.push(features);
   } else {
-    for (const url of decision.imageUrls) {
-      const { image, rows } = await fetchD1Image(url);
+    const fetched = await mapConcurrent(decision.imageUrls, IMAGE_FETCH_CONCURRENCY, (url) =>
+      fetchD1Image(url),
+    );
+    for (const { image, rows } of fetched) {
       const features = d1.encode_image(image.patches, image.grid, image.grid);
       prefixRows += rows;
       parts.push(features);

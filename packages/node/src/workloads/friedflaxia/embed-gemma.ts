@@ -83,14 +83,31 @@ export function getEmbedGemmaCacheSnapshot(): NodeModelCacheSnapshot {
   };
 }
 
-/** Matryoshka truncation requires re-normalising the prefix. */
-export function truncateAndNormalize(vector: number[], dimensions: number): number[] {
-  const out = vector.slice(0, dimensions);
+/**
+ * Matryoshka truncation requires re-normalising the prefix.
+ *
+ * `normalizePrefix` is the allocation-light core: it reads the first
+ * `dimensions` values straight from the source (no intermediate `slice` or
+ * `Array.from`) and writes the result once. The norm is accumulated in the same
+ * index order and each value divided by the same norm as before, so results are
+ * bit-identical.
+ */
+function normalizePrefix(source: ArrayLike<number>, dimensions: number): number[] {
+  const length = Math.min(dimensions, source.length);
   let norm = 0;
-  for (const value of out) norm += value * value;
+  for (let i = 0; i < length; i += 1) norm += source[i] * source[i];
   norm = Math.sqrt(norm);
-  if (norm === 0) return out;
-  return out.map((value) => value / norm);
+  const out = new Array<number>(length);
+  if (norm === 0) {
+    for (let i = 0; i < length; i += 1) out[i] = source[i];
+    return out;
+  }
+  for (let i = 0; i < length; i += 1) out[i] = source[i] / norm;
+  return out;
+}
+
+export function truncateAndNormalize(vector: number[], dimensions: number): number[] {
+  return normalizePrefix(vector, dimensions);
 }
 
 /** Embed one or more texts with an already-loaded model. */
@@ -112,7 +129,7 @@ export async function embedTexts(
         `friedflaxia: expected ${FRIEDFLAXIA_EMBED_GEMMA.dimensions} embedding values, got ${embedding.length}`,
       );
     }
-    vectors.push(truncateAndNormalize(Array.from(embedding), dimensions));
+    vectors.push(normalizePrefix(embedding, dimensions));
   }
   await onBatch?.();
   return vectors;
