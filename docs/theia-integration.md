@@ -414,5 +414,10 @@ License safety comes first; avoid PolyForm Noncommercial models.
       distribute LoRA adapters via `THEIA_LORA_ADAPTERS` pins
       (`url`/`sha256`/`maxBytes`/`revision`) and extend warm `modelCache`
       entries with `adapterId` (T5).
-- [ ] Add the block/KV cache so a denoise step does not recompute the prefix.
+- [x] Add the block/KV cache so a denoise step does not recompute the prefix.
+      Committed prefixes live in wasm `DllmSession` instances. A session is keyed
+      by model, expert, phase (`generate`/`denoise`), `canvas.version` and an
+      FNV-1a fingerprint of the prompt + canvas text, so it is reused across
+      rounds only while all of those are unchanged; any other change disposes
+      the old prefix and builds a fresh session.
 - [ ] Add a Theia single-expert / multi-expert generation check.
