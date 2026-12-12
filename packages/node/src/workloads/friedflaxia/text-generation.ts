@@ -79,19 +79,29 @@ export function assertPlamoPayload(payload: AiInferencePayload): { input: string
   return { input: payload.input, maxNewTokens };
 }
 
-export async function generateWithModel(
+/**
+ * Generation for an already-validated request. Kept private so callers that
+ * have run `assertPlamoPayload` do not validate the payload a second time.
+ */
+async function generateValidated(
   plamo: PlamoModel,
-  payload: AiInferencePayload,
+  input: string,
+  maxNewTokens: number,
   onToken?: (token: string) => void | Promise<void>,
 ): Promise<AiInferenceResult> {
-  const { input, maxNewTokens } = assertPlamoPayload(payload);
   const prompt = plamo.encode(input, true);
   let generated: Uint32Array;
   if (plamo.generate_stream && onToken) {
     // The vendored wasm export is `generate_stream`. It awaits the callback
     // between tokens, so the worker can abort and send heartbeats.
+    //
+    // `decode` returns a fresh string and does not retain the id slice, so one
+    // scratch buffer can be reused for every token instead of allocating a
+    // single-element Uint32Array per step.
+    const tokenBuffer = new Uint32Array(1);
     generated = await plamo.generate_stream(prompt, maxNewTokens, async (token: number) => {
-      const text = plamo.decode(Uint32Array.from([token]));
+      tokenBuffer[0] = token;
+      const text = plamo.decode(tokenBuffer);
       if (text) await onToken(text);
     });
   } else {
@@ -107,6 +117,15 @@ export async function generateWithModel(
   return { output: [{ generated_text: text }] };
 }
 
+export async function generateWithModel(
+  plamo: PlamoModel,
+  payload: AiInferencePayload,
+  onToken?: (token: string) => void | Promise<void>,
+): Promise<AiInferenceResult> {
+  const { input, maxNewTokens } = assertPlamoPayload(payload);
+  return generateValidated(plamo, input, maxNewTokens, onToken);
+}
+
 export async function handleFriedFlaxiaTextGeneration(
   payload: AiInferencePayload,
   onToken?: (token: string) => void | Promise<void>,
@@ -120,15 +139,7 @@ export async function handleFriedFlaxiaTextGeneration(
   }
   const plamo = await loadFriedFlaxiaPlamo();
   const startedAt = performance.now();
-  const result = await generateWithModel(
-    plamo,
-    {
-      ...payload,
-      input,
-      options: { ...payload.options, max_new_tokens: maxNewTokens },
-    },
-    onToken,
-  );
+  const result = await generateValidated(plamo, input, maxNewTokens, onToken);
   console.log(
     `[flaxia-node] friedflaxia: PLaMO done execMs=${Math.round(performance.now() - startedAt)} maxNewTokens=${maxNewTokens}`,
   );
