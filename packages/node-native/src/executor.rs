@@ -92,7 +92,6 @@ impl Runner {
         // can be killed as a group), no privilege gain, and death with the node.
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::process::CommandExt;
             // SAFETY: the closure only calls async-signal-safe syscalls
             // (setsid/prctl) and allocates nothing.
             unsafe {
