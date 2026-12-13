@@ -17,6 +17,11 @@
     "dev:node": "npm run dev --workspace=packages/node",
     "dev:text-analyzer": "npm run dev --workspace=packages/text-analyzer"
   },
+  "overrides": {
+    "undici": "^7.30.1",
+    "sharp": "^0.35.5",
+    "ws": "^8.23.1"
+  },
   "devDependencies": {
     "esbuild": "^0.28.1",
     "jsdom": "^29.1.1",
