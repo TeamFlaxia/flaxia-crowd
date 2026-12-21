@@ -106,20 +106,38 @@ function renderScores(results: SentimentResult[], topLabel: string, topScore: nu
   resultsSection.style.display = 'flex';
 }
 
-function addHistory(text: string, label: string, score: number) {
-  const emptyMsg = historyList.querySelector('.history-empty');
-  if (emptyMsg) emptyMsg.remove();
-
+// XSS invariant: history text is user-controlled and round-tripped through
+// localStorage. Never build these rows with innerHTML — use textContent so a
+// crafted stored value cannot execute script in the page origin.
+function createHistoryItem(text: string, label: string, score: number): HTMLDivElement {
   const idx = getLabelIndex(label);
   const displayName = SENTIMENT_NAMES[idx];
 
   const item = document.createElement('div');
   item.className = 'history-item';
-  item.innerHTML = `
-    <span class="history-item-text">${escapeHtml(text)}</span>
-    <span class="history-item-badge score-${idx}">${displayName}</span>
-    <span class="history-item-score">${(score * 100).toFixed(0)}%</span>
-  `;
+
+  const textSpan = document.createElement('span');
+  textSpan.className = 'history-item-text';
+  textSpan.textContent = text;
+
+  const badgeSpan = document.createElement('span');
+  badgeSpan.className = `history-item-badge score-${idx}`;
+  badgeSpan.textContent = displayName;
+
+  const scoreSpan = document.createElement('span');
+  scoreSpan.className = 'history-item-score';
+  scoreSpan.textContent = `${(score * 100).toFixed(0)}%`;
+
+  item.append(textSpan, badgeSpan, scoreSpan);
+  return item;
+}
+
+function addHistory(text: string, label: string, score: number) {
+  const emptyMsg = historyList.querySelector('.history-empty');
+  if (emptyMsg) emptyMsg.remove();
+
+  const displayName = SENTIMENT_NAMES[getLabelIndex(label)];
+  const item = createHistoryItem(text, label, score);
   item.addEventListener('click', () => {
     analysisInput.value = text;
     analysisInput.focus();
@@ -138,15 +156,7 @@ function restoreHistory() {
   const emptyMsg = historyList.querySelector('.history-empty');
   if (emptyMsg) emptyMsg.remove();
   for (const entry of entries) {
-    const idx = getLabelIndex(entry.label);
-    const displayName = SENTIMENT_NAMES[idx];
-    const item = document.createElement('div');
-    item.className = 'history-item';
-    item.innerHTML = `
-      <span class="history-item-text">${escapeHtml(entry.text)}</span>
-      <span class="history-item-badge score-${idx}">${displayName}</span>
-      <span class="history-item-score">${(entry.score * 100).toFixed(0)}%</span>
-    `;
+    const item = createHistoryItem(entry.text, entry.label, entry.score);
     item.addEventListener('click', () => {
       analysisInput.value = entry.text;
       analysisInput.focus();
@@ -156,15 +166,13 @@ function restoreHistory() {
   }
 }
 
-function escapeHtml(text: string): string {
-  const d = document.createElement('div');
-  d.textContent = text;
-  return d.innerHTML;
-}
-
 clearHistoryBtn.addEventListener('click', () => {
   localStorage.removeItem('ta_history');
-  historyList.innerHTML = '<div class="history-empty">まだ分析履歴がありません</div>';
+  historyList.replaceChildren();
+  const emptyMsg = document.createElement('div');
+  emptyMsg.className = 'history-empty';
+  emptyMsg.textContent = 'まだ分析履歴がありません';
+  historyList.appendChild(emptyMsg);
 });
 
 newAnalysisBtn.addEventListener('click', () => {
@@ -317,9 +325,23 @@ async function submitAnalysis() {
     updateVisualizer('failed', 'Error');
   } finally {
     analyzeBtn.disabled = false;
-    analyzeBtn.innerHTML = `
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="M21 21L16.65 16.65"/></svg>
-      感情分析を実行
-    `;
+    analyzeBtn.replaceChildren();
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('width', '18');
+    icon.setAttribute('height', '18');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('fill', 'none');
+    icon.setAttribute('stroke', 'currentColor');
+    icon.setAttribute('stroke-width', '2.5');
+    icon.setAttribute('stroke-linecap', 'round');
+    icon.setAttribute('stroke-linejoin', 'round');
+    const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    circle.setAttribute('cx', '11');
+    circle.setAttribute('cy', '11');
+    circle.setAttribute('r', '8');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M21 21L16.65 16.65');
+    icon.append(circle, path);
+    analyzeBtn.append(icon, document.createTextNode('感情分析を実行'));
   }
 }
